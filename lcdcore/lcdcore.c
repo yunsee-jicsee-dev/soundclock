@@ -55,6 +55,20 @@ void lc_blit_mask(uint16_t *fb, int w, int h, int x, int y, const uint8_t *mask,
     }
 }
 
+/* 브레젠험 선: 양 끝점 포함, 화면 밖 점은 버린다. */
+void lc_line(uint16_t *fb, int w, int h, int x0, int y0, int x1, int y1, uint16_t c) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+    int dy = y1 > y0 ? -(y1 - y0) : -(y0 - y1), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        if (x0 >= 0 && x0 < w && y0 >= 0 && y0 < h) fb[y0 * w + x0] = c;
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
 void lc_bars(uint16_t *fb, int w, int h, int x, int y, int bw, int gap, int maxh, int n,
              const uint8_t *levels, const uint8_t *peaks, uint16_t c_bar, uint16_t c_peak, uint16_t c_dim) {
     for (int i = 0; i < n; i++) {

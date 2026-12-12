@@ -5,6 +5,7 @@ LCD 스레드에서만 쓴다. 애니메이션은 프레임마다 잘라 낸 dt(
 """
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,9 +16,14 @@ from .. import dsp
 from ..analysis import AnalysisFrame
 from ..config import State, UiConfig
 from ..i18n import next_lang, strings
-from .pages import (H, PAGE_NAMES, SETTINGS_ITEMS, W, View, clock_text, render_badge, render_frame_flash,
-                    render_intro, render_page, render_toast, setting_value_text)
+from ..ui.base import Outcome, draw_error, draw_hints, draw_title
+from ..ui.nav import Move, Nav, entry_id
+from ..ui.registry import CLASSIC, Registry, Services
+from .pages import (H, SETTINGS_ITEMS, W, View, clock_text, draw_dots, draw_mic, render_badge, render_classic,
+                    render_frame_flash, render_intro, render_toast, setting_value_text)
 from .themes import THEMES
+
+log = logging.getLogger(__name__)
 
 SLIDE_S = 0.38
 TOAST_IN_S = 0.25
@@ -40,7 +46,6 @@ PARALLAX = 0.35         # 넘길 때 나가는 화면은 이 비율만큼만 움
 MAX_DT = 0.1
 MAX_TOASTS = 3
 TOAST_TOP, TOAST_HIDDEN = 4, -30
-CLOCK_PAGE, FREQ_PAGE, SETTINGS_PAGE = 0, 1, PAGE_NAMES.index("설정")
 N_BANDS = 32
 
 
@@ -48,6 +53,13 @@ N_BANDS = 32
 class SettingsChange:
     key: str          # "theme", "source", "notes_enabled", "auto_page", "backlight", "language"
     value: object
+
+
+@dataclass
+class CommandResult:
+    setting: SettingsChange | None = None
+    exit_mode: bool = False
+    ui: str | None = None          # 화면이 부탁한 명령 ("theme:next" 등)
 
 
 @dataclass
@@ -75,13 +87,20 @@ def _ease_out_back(p: float, s: float = 1.2) -> float:
 
 
 class ScreenController:
-    def __init__(self, core, fonts, state: State, ui: UiConfig, intro: bool = False):
+    def __init__(self, core, fonts, state: State, ui: UiConfig, intro: bool = False,
+                 svc: Services | None = None):
         self.core, self.fonts, self.state, self.ui = core, fonts, state, ui
+        self.svc = svc or Services()
+        self.registry = Registry(core, fonts, self.svc)
+        self.navigator = Nav(ui.favorites, state)
         self.sliding = False
         self.slide_offset = 0
         self._slide_elapsed = 0.0
-        self._slide_from = state.page
+        self._slide_from = self.navigator.top
+        self._slide_from_root = True
         self._slide_dir = 1
+        self._idle = 0.0
+        self._ctx: View | None = None
         self._slide_started = -math.inf      # nav를 막을지 판단하는 데만 쓰는 monotonic 시각
         self.toasts: list[Toast] = []
         self._toast_elapsed = 0.0
@@ -125,20 +144,30 @@ class ScreenController:
         return 0.0 if self._flash_elapsed >= FLASH_S else 1.0 - _ease_out(self._flash_elapsed / FLASH_S)
 
     # ── 입력 ──────────────────────────────────────────────────────────
-    def nav(self, delta: int, now: float) -> None:
-        """좌우 넘김. 넘김이 시작된 지 SLIDE_S가 안 됐으면 무시."""
-        if delta == 0 or self._blocked(now):
-            return
-        self._start_slide((self.state.page + delta) % len(PAGE_NAMES), 1 if delta > 0 else -1, now)
-        self._manual()
+    @property
+    def favorites(self) -> tuple:
+        return self.navigator.favorites
+
+    @property
+    def top_id(self) -> str:
+        return self.navigator.top_id
+
+    def nav_delta(self, delta: int, now: float) -> None:
+        if delta:
+            self.command("right" if delta > 0 else "left", now)
+
+    def nav(self, delta: int, now: float) -> None:      # 1차 이름 (테스트·시뮬레이터)
+        self.nav_delta(delta, now)
 
     def goto(self, page: int, now: float) -> None:
-        """숫자키: 그 화면으로 바로. 오른쪽에 있으면 오른쪽에서, 왼쪽에 있으면 왼쪽에서 들어온다."""
-        page %= len(PAGE_NAMES)
-        if page == self.state.page or self._blocked(now):
-            return
-        self._start_slide(page, 1 if page > self.state.page else -1, now)
-        self._manual()
+        """숫자키: 그 즐겨찾기로 바로. 오른쪽에 있으면 오른쪽에서, 왼쪽에 있으면 왼쪽에서 들어온다."""
+        self.command(f"page{page}", now)
+
+    def up_down(self, delta: int, now: float) -> SettingsChange | None:
+        return self.command("up" if delta < 0 else "down", now).setting
+
+    def enter(self, now: float) -> SettingsChange | None:
+        return self.command("enter", now).setting
 
     def _blocked(self, now: float) -> bool:
         return self.sliding and now - self._slide_started < SLIDE_S
@@ -147,13 +176,50 @@ class ScreenController:
         self._since_manual = 0.0
         self._auto_entered = False
 
-    def up_down(self, delta: int, now: float) -> SettingsChange | None:
-        if self.state.page == SETTINGS_PAGE:
-            self._sel_from = self.sel_pos
-            self.settings_sel = (self.settings_sel + delta) % len(SETTINGS_ITEMS)
-            self._sel_to = float(self.settings_sel)
-            self._sel_elapsed = 0.0
-            return None
+    def command(self, cmd: str, now: float) -> CommandResult:
+        """키 명령 하나 (left·right·up·down·enter·back·home·menu·zero·pageN, 반복은 ":rep")."""
+        self._idle = 0.0
+        top = self.navigator.top
+        uses, repeat = self.registry.uses(top)
+        base = cmd.split(":")[0]
+        screen_key = base in uses or (base.startswith("page") and "digits" in uses)
+        if self._blocked(now) and not screen_key and base not in ("up", "down"):
+            return CommandResult()
+        was_root = self.navigator.at_root
+        res = self.navigator.command(cmd, uses, repeat)
+        if res.exit_mode:
+            return CommandResult(exit_mode=True)
+        if res.theme_delta:
+            return CommandResult(setting=self._theme_step(res.theme_delta, now))
+        if res.move is not None:
+            self._begin_move(res.move, was_root, now)
+            self._manual()
+            return CommandResult()
+        if res.to_screen is not None:
+            return self._screen_key(top, res.to_screen, now)
+        return CommandResult()
+
+    def open(self, sid: str, now: float) -> bool:
+        """동작 open:<앱>: 지금 화면 위에 쌓는다."""
+        if sid == "home":
+            mv = self.navigator.home()
+            if mv:
+                self._begin_move(mv, self.navigator.at_root, now)
+            return True
+        if not self.registry.known(sid):
+            return False
+        was_root = self.navigator.at_root
+        entry = sid
+        from .. import appids
+        a = appids.app(sid)
+        if a is not None and a.stage > 1:
+            from ..ui.base import ComingSoon
+            entry = ComingSoon(self.core, self.fonts, self.svc, sid)
+        self._begin_move(self.navigator.push(entry), was_root, now)
+        self._manual()
+        return True
+
+    def _theme_step(self, delta: int, now: float) -> SettingsChange:
         old = self.state.theme
         new = (old + delta) % len(THEMES)
         self._fade_from, self._fade_elapsed = (old, self.state.language), 0.0
@@ -162,17 +228,58 @@ class ScreenController:
         self.toast(s["theme_changed"], s["themes"][new], now)
         return SettingsChange("theme", new)
 
-    def enter(self, now: float) -> SettingsChange | None:
-        """설정 페이지에서 고른 항목의 다음 값. state는 바꾸지 않는다(앱이 적용)."""
-        if self.state.page != SETTINGS_PAGE:
+    def set_theme(self, new: int, now: float) -> SettingsChange:
+        return self._theme_step((new - self.state.theme) % len(THEMES) or len(THEMES), now) \
+            if new != self.state.theme else SettingsChange("theme", new)
+
+    def _screen_key(self, entry, cmd: str, now: float) -> CommandResult:
+        base = cmd.split(":")[0]
+        if self.registry.is_classic(entry):
+            if entry == "settings":
+                return CommandResult(setting=self._settings_key(base, now))
+            return CommandResult()
+        scr = self.registry.get(entry)
+        ctx = self._ctx_view(now)
+        scr._lang = ctx.lang
+        try:
+            out = scr.key(cmd, ctx)
+        except Exception:
+            log.exception("화면 %s 키 오류", scr.app_id)
+            self.toast(strings(self.state.language)["pages"][0], "오류가 났어요", now)
+            return CommandResult()
+        return self._outcome(out, now)
+
+    def _outcome(self, out: Outcome | None, now: float) -> CommandResult:
+        if out is None:
+            return CommandResult()
+        if out.toast:
+            self.toast(out.toast[0], out.toast[1], now)
+        was_root = self.navigator.at_root
+        if out.push is not None:
+            self._begin_move(self.navigator.push(out.push), was_root, now)
+        elif out.pop:
+            mv = self.navigator.pop()
+            if mv:
+                self._begin_move(mv, was_root, now)
+        return CommandResult(setting=out.setting, ui=out.ui)
+
+    def _settings_key(self, base: str, now: float) -> SettingsChange | None:
+        if base in ("up", "down"):
+            delta = -1 if base == "up" else 1
+            self._sel_from = self.sel_pos
+            self.settings_sel = (self.settings_sel + delta) % len(SETTINGS_ITEMS)
+            self._sel_to = float(self.settings_sel)
+            self._sel_elapsed = 0.0
             return None
-        self._flash_elapsed = 0.0
-        key = SETTINGS_ITEMS[self.settings_sel]
-        if key == "source":
-            return SettingsChange(key, "desktop" if self.state.source == "mic" else "mic")
-        if key == "language":
-            return SettingsChange(key, next_lang(self.state.language))
-        return SettingsChange(key, not getattr(self.state, key))
+        if base == "enter":
+            self._flash_elapsed = 0.0
+            key = SETTINGS_ITEMS[self.settings_sel]
+            if key == "source":
+                return SettingsChange(key, "desktop" if self.state.source == "mic" else "mic")
+            if key == "language":
+                return SettingsChange(key, next_lang(self.state.language))
+            return SettingsChange(key, not getattr(self.state, key))
+        return None
 
     def toast(self, title: str, body: str, now: float) -> None:
         self.toasts.append(Toast(title, body))
@@ -195,9 +302,11 @@ class ScreenController:
         dt = 0.0 if self._last_now is None else min(MAX_DT, max(0.0, now - self._last_now))
         self._last_now = now
         self.last_dt = dt
+        self._frame_args = (wall, analysis, hold_progress, mic_missing)
         self._advance(dt, analysis, now, wall)
         args = (wall, analysis, hold_progress, mic_missing)
         theme = THEMES[self.state.theme]
+        self._tick_screen(dt, now)
         if self._fade_from is not None:
             ft, fl = self._fade_from
             self._compose(self._theme_a, THEMES[ft], fl, *args)
@@ -210,14 +319,44 @@ class ScreenController:
             render_intro(self.core, self._out, theme, self._intro_elapsed / INTRO_S)
         return self._out
 
-    def _start_slide(self, target: int, direction: int, now: float) -> None:
-        self._slide_from = self.state.page
-        self.state.page = target
-        self._slide_dir = direction
+    def _begin_move(self, move: Move | None, from_root: bool, now: float) -> None:
+        if move is None:
+            return
+        self._slide_from = move.from_entry
+        self._slide_from_root = from_root
+        self._slide_dir = move.direction
         self._slide_elapsed = 0.0
         self._slide_started = now
         self.sliding = True
         self.slide_offset = 0
+        scr = self.registry.get(self.navigator.top)
+        if scr is not None:
+            try:
+                scr.on_show(self._ctx_view(now))
+            except Exception:
+                log.exception("화면 %s on_show 오류", scr.app_id)
+
+    def _start_slide(self, fav_index: int, direction: int, now: float) -> None:
+        was_root = self.navigator.at_root
+        self._begin_move(self.navigator.goto_fav(fav_index, direction), was_root, now)
+
+    def _ctx_view(self, now: float) -> View:
+        wall, analysis, hold, mic = getattr(self, "_frame_args", (datetime.now(), None, 0.0, False))
+        v = self._view(THEMES[self.state.theme], self.state.language, wall, analysis, hold, mic)
+        v.now = now
+        return v
+
+    def _tick_screen(self, dt: float, now: float) -> None:
+        scr = self.registry.get(self.navigator.top)
+        if scr is None:
+            return
+        if scr.wants_pinctrl and self.svc.hub is not None:
+            self.svc.hub.poller.want(True)
+        try:
+            scr._lang = self.state.language
+            scr.tick(dt, self._ctx_view(now))
+        except Exception:
+            log.exception("화면 %s tick 오류", scr.app_id)
 
     def _advance(self, dt: float, analysis: AnalysisFrame | None, now: float, wall: datetime) -> None:
         if self.sliding:
@@ -257,18 +396,26 @@ class ScreenController:
         dsp.smooth(np.array([analysis.overall if analysis is not None else 0.0]), self._eye, dt)
 
         self._since_manual += dt
+        self._idle += dt
         if analysis is not None and analysis.voiced:
             self._voiced_s, self._quiet_s = self._voiced_s + dt, 0.0
         else:
             self._voiced_s, self._quiet_s = 0.0, self._quiet_s + dt
-        if not self.state.auto_page or self.sliding:
+        if self.sliding:
             return
-        if (self.state.page == CLOCK_PAGE and self._voiced_s >= AUTO_ON_S
+        if (not self.navigator.at_root and self._idle >= self.ui.idle_home_s
+                and self.registry.kind(self.navigator.top) == "menu"):
+            self._begin_move(self.navigator.home(), False, now)      # 메뉴를 그냥 두면 홈으로
+            return
+        favs = self.navigator.favorites
+        if not self.state.auto_page or not self.navigator.at_root or "freq" not in favs or favs[0] != "home":
+            return
+        if (self.navigator.fav_entry == "home" and self._voiced_s >= AUTO_ON_S
                 and self._since_manual >= MANUAL_HOLD_S):
-            self._start_slide(FREQ_PAGE, 1, now)
+            self._start_slide(favs.index("freq"), 1, now)
             self._auto_entered = True
-        elif self.state.page == FREQ_PAGE and self._auto_entered and self._quiet_s >= AUTO_OFF_S:
-            self._start_slide(CLOCK_PAGE, -1, now)
+        elif self.navigator.fav_entry == "freq" and self._auto_entered and self._quiet_s >= AUTO_OFF_S:
+            self._start_slide(0, -1, now)
             self._auto_entered = False
 
     def _advance_rolls(self, dt: float) -> None:
@@ -309,16 +456,17 @@ class ScreenController:
                     lang=lang, sel_y=self.sel_pos,
                     rolls={k: (old, e / ROLL_S) for k, (old, e) in self.rolls.items()},
                     flash=self.flash, clock_prev=self._digit_prev if fading else None,
-                    clock_fade=_ease_out(self._digit_elapsed / DIGIT_FADE_S) if fading else 1.0)
+                    clock_fade=_ease_out(self._digit_elapsed / DIGIT_FADE_S) if fading else 1.0,
+                    now=self._last_now or 0.0, svc=self.svc)
 
     def _compose(self, dst: np.ndarray, theme, lang, wall, analysis, hold_progress, mic_missing) -> None:
         view = self._view(theme, lang, wall, analysis, hold_progress, mic_missing)
         if self.sliding:
-            render_page(self.core, self.fonts, self._page_a, self._slide_from, view)
-            render_page(self.core, self.fonts, self._page_b, self.state.page, view)
+            self._render_entry(self._page_a, self._slide_from, view, self._slide_from_root)
+            self._render_entry(self._page_b, self.navigator.top, view, self.navigator.at_root)
             self._compose_slide(dst, self._page_a, self._page_b, theme)
         else:
-            render_page(self.core, self.fonts, dst, self.state.page, view)
+            self._render_entry(dst, self.navigator.top, view, self.navigator.at_root)
         if self.toasts and self.toast_y > TOAST_HIDDEN:
             render_toast(self.core, self.fonts, dst, self.toasts[0].title, self.toasts[0].body, self.toast_y,
                          theme, lang)
@@ -328,6 +476,39 @@ class ScreenController:
             render_badge(self.core, self.fonts, dst, theme, lang, slide)
         if self._mode_flash_elapsed < MODE_FLASH_S:
             render_frame_flash(self.core, dst, theme, 1.0 - _ease_out(self._mode_flash_elapsed / MODE_FLASH_S))
+
+    def _render_entry(self, dst: np.ndarray, entry, view: View, root: bool) -> None:
+        """화면 하나. 즐겨찾기(root)면 아래에 위치 점, 쌓인 화면이면 키 안내 줄."""
+        from .. import appids
+        lang = view.lang
+        favs = self.navigator.favorites
+        dots = (len(favs), self.state.page % len(favs)) if root else None
+        sid = entry_id(entry)
+        if self.registry.is_classic(entry):
+            title = strings(lang)["pages"][CLASSIC[sid]] if sid != "home" or root else appids.title("home", lang)
+            render_classic(self.core, self.fonts, dst, CLASSIC[sid], view, title, dots)
+            if not root:
+                hints = [("left", "뒤로" if lang != "zh" else "返回")]
+                if sid == "settings":
+                    hints += [("OK", "바꾸기" if lang != "zh" else "切换"), ("ud", "고르기" if lang != "zh" else "选择")]
+                draw_hints(self.core, self.fonts, dst, hints, view)
+            return
+        scr = self.registry.get(entry)
+        self.core.fill(dst, view.theme.bg)
+        scr._lang = lang
+        try:
+            scr.render(dst, view)
+        except Exception:
+            log.exception("화면 %s 그리기 오류", scr.app_id)
+            self.core.fill(dst, view.theme.bg)
+            draw_error(self.core, self.fonts, dst, view)
+        self.core.fill_rect(dst, 0, 0, W, 14, view.theme.bg)
+        draw_title(self.core, self.fonts, dst, scr.title(lang), scr.corner(view), view)
+        draw_mic(self.core, self.fonts, dst, view)
+        if root:
+            draw_dots(self.core, dst, dots[0], dots[1], view.theme)
+        else:
+            draw_hints(self.core, self.fonts, dst, scr.hints(lang), view)
 
     def _compose_slide(self, dst: np.ndarray, old: np.ndarray, new: np.ndarray, theme) -> None:
         """새 화면이 덮으며 들어오고, 나가는 화면은 천천히 밀리며 어두워진다 + 경계에 빛 한 줄."""

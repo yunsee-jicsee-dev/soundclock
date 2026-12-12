@@ -42,6 +42,8 @@ class View:
     flash: float = 0.0                                 # Enter 번쩍임 0~1
     clock_prev: str | None = None                      # 바뀌기 전 시각 숫자 (닉시 크로스페이드)
     clock_fade: float = 1.0
+    now: float = 0.0                                   # monotonic (앱 화면의 시간 계산용)
+    svc: object = None                                 # GPIO 묶음 등 (ui.base.Services)
 
 
 def _faces(lang: str) -> tuple[tuple[str, int], tuple[str, int]]:
@@ -106,18 +108,30 @@ def _dot(core, fb, cx, cy, r, color):
     core.sector(fb, cx * 16 + 8, cy * 16 + 8, 0, r * 16, 0, 360000, color)
 
 
-def _header(core, fonts, fb, page, v: View):
+def draw_mic(core, fonts, fb, v: View) -> None:
+    """머리줄 오른쪽: 마이크 점 (소리가 들리면 밝게), 마이크가 없으면 글자."""
     t = v.theme
-    s = strings(v.lang)
-    ui, small = _faces(v.lang)
-    _text(core, fonts, fb, s["pages"][page], 6, 3, ui, t.fg)
+    _, small = _faces(v.lang)
     if v.mic_missing:
-        _text(core, fonts, fb, s["mic_missing"], 156, 3, small, t.accent, "right")
+        _text(core, fonts, fb, strings(v.lang)["mic_missing"], 156, 3, small, t.accent, "right")
     else:
         voiced = v.frame is not None and v.frame.voiced
         _dot(core, fb, 147, 6, 3, t.fg if voiced else t.dim)
-    for i in range(len(PAGE_NAMES)):
-        core.fill_rect(fb, 59 + i * 9, 123, 5, 2, t.accent if i == page else t.dim)
+
+
+def draw_dots(core, fb, n: int, index: int, theme: Theme) -> None:
+    """즐겨찾기 위치 점 (가운데 정렬, 5개면 1차와 같은 x=59부터)."""
+    x0 = (W - (n * 9 - 4)) // 2
+    for i in range(n):
+        core.fill_rect(fb, x0 + i * 9, 123, 5, 2, theme.accent if i == index else theme.dim)
+
+
+def _header(core, fonts, fb, title: str, v: View, dots: tuple[int, int] | None):
+    ui, _ = _faces(v.lang)
+    _text(core, fonts, fb, title, 6, 3, ui, v.theme.fg)
+    draw_mic(core, fonts, fb, v)
+    if dots is not None:
+        draw_dots(core, fb, dots[0], dots[1], v.theme)
 
 
 def _ghost_mask(fonts, size: int) -> np.ndarray:
@@ -265,9 +279,16 @@ _PAGES = (_clock, _freq, _spectrum, _magic_eye, _settings)
 
 
 def render_page(core, fonts, fb: np.ndarray, page: int, view: View) -> None:
+    """1차 페이지 (즐겨찾기 5개 기본 배치일 때와 같은 그림)."""
+    render_classic(core, fonts, fb, page, view, strings(view.lang)["pages"][page], (len(PAGE_NAMES), page))
+
+
+def render_classic(core, fonts, fb: np.ndarray, page: int, view: View, title: str,
+                   dots: tuple[int, int] | None) -> None:
+    """1차 페이지 본문 + 머리줄. dots=(개수, 위치)면 아래에 즐겨찾기 점."""
     core.fill(fb, view.theme.bg)
     _PAGES[page](core, fonts, fb, view)
-    _header(core, fonts, fb, page, view)
+    _header(core, fonts, fb, title, view, dots)
 
 
 def render_toast(core, fonts, fb, title: str, body: str, y: int, theme: Theme, lang: str = "ko") -> None:

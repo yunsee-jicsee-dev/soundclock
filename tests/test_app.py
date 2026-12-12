@@ -150,7 +150,7 @@ def test_lcd_navigation_and_enter_toast(tmp_path):
     assert load_state(app.state_path, app.cfg).notes_enabled is False
     app.state.page = 0
     app.handle_lcd_command("up", 2.0)
-    assert app.state.theme == 2 and load_state(app.state_path, app.cfg).theme == 2
+    assert app.state.theme == 6 and load_state(app.state_path, app.cfg).theme == 6   # 7개 테마에서 0 → 위 → 6
 
 
 def test_start_stop_runs_threads_and_blanks_lcd(tmp_path):
@@ -177,3 +177,76 @@ def test_number_key_command_and_language_switch(tmp_path):
     app.handle_trigger(Trigger("C", "F13", "C6", 1046.5, "도"))
     assert f.notifier.shown[-1] == ("检测到 Do · F13", "C6 · 1046Hz 保持了 0.5 秒")
     assert f.screen_toasts[-1] == ("检测到 C6", "执行 F13")
+
+
+# ── 2차: 화면 스택 · GPIO ─────────────────────────────────────────────
+
+class ModeKeyboard(FakeKeyboard):
+    def __init__(self):
+        super().__init__()
+        self.modes = []
+
+    def on_mode(self, on):
+        self.modes.append(on)
+
+
+def make_gpio_app(tmp_path):
+    from soundclock.gpio.backend import FakeBackend
+    from soundclock.gpio.hub import GpioHub
+    from soundclock.gpio.spec import FanConfig, GpioConfig, PinSpec
+    cfg = Config(gpio=GpioConfig(pins=(PinSpec("lamp", 17), PinSpec("fan", 13)), fan=FanConfig(pin="fan")))
+    state = State.from_config(cfg)
+    hub = GpioHub(cfg, state, backend=FakeBackend(), stats_path=tmp_path / "ps.json", log_dir=tmp_path / "log",
+                  pinctrl_runner=lambda: ({}, ""), read_temp=lambda: 40.0)
+    parts = dict(display=FakeDisplay(), audio=FakeAudio(), keyboard=ModeKeyboard(), vk=FakeVK(),
+                 notifier=FakeNotifier())
+    t = [0.0]
+    app = App(cfg, state, tmp_path / "state.json", core=load_core("numpy"), fonts=FontBank(FONTS), hub=hub,
+              clock=lambda: t[0], **parts)
+    real = app.handle_lcd_command
+
+    def at(cmd, now):                   # 시작 전에는 화면 작업이 app.clock()으로 바로 돈다
+        t[0] = now
+        real(cmd, now)
+    app.handle_lcd_command = at
+    return app, Fakes(app, **parts)
+
+
+def test_esc_goes_back_and_exits_mode_only_at_home(tmp_path):
+    app, f = make_gpio_app(tmp_path)
+    app.handle_lcd_command("toggle", 0.0)
+    app.handle_lcd_command("enter", 0.1)
+    assert app.screen.top_id == "menu"
+    app.handle_lcd_command("back", 1.0)
+    assert app.screen.top_id == "home" and app.lcd_mode and f.keyboard.modes == []
+    app.handle_lcd_command("back", 2.0)
+    assert not app.lcd_mode and f.keyboard.modes == [False] and f.notifier.shown[-1] == LCD_MODE_OFF
+
+
+def test_gpio_buttons_open_actions_and_gpio_settings(tmp_path):
+    app, f = make_gpio_app(tmp_path)
+    app.handle_lcd_command("button:enter", 0.0)                 # 조작 모드가 아니어도 버튼은 된다
+    assert app.screen.top_id == "menu"
+    app.handle_lcd_command("button:home", 1.0)
+    assert app.screen.top_id == "home"
+    app.handle_lcd_command("open:fan", 2.0)
+    assert app.screen.top_id == "fan"
+    app.handle_lcd_command("enter", 3.0)                         # 팬 모드 자동 → 켜짐
+    assert app.state.fan_mode == "on" and app.hub.gpio.is_on("fan")
+    assert load_state(app.state_path, app.cfg).fan_mode == "on"
+    app.handle_lcd_command("theme:3", 4.0)
+    assert app.state.theme == 3
+    app.handle_lcd_command("theme:next", 5.0)
+    assert app.state.theme == 4
+    app.apply_setting(SettingsChange("pinlog_on", False))
+    assert app.hub.log.enabled is False
+    app.on_gpio_notice("전등 꺼짐", "30분 넘게 켜져 있어서 껐어요")
+    assert f.notifier.shown[-1] == ("전등 꺼짐", "30분 넘게 켜져 있어서 껐어요")
+    assert f.screen_toasts[-1] == ("전등 꺼짐", "30분 넘게 켜져 있어서 껐어요")
+
+
+def test_stop_closes_gpio_and_turns_outputs_off(tmp_path):
+    app, f = make_gpio_app(tmp_path)
+    app.hub.gpio.set("lamp", "on", "lcd")
+    app.stop()
+    assert not app.hub.gpio.pins["lamp"].dev and (tmp_path / "ps.json").exists()

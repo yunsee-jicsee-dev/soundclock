@@ -1,0 +1,142 @@
+"""앱 목록 (순수 데이터): 메뉴 10묶음, 앱 69개의 id·묶음·아이콘·이름(한국어/중국어)·만드는 단계.
+
+화면 코드(apps/registry.py)와 설정 검사(config.py)가 같이 쓴다. 여기에는 무거운 import가 없다.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+CATEGORIES = ("clock", "sound", "commands", "gpio", "stats", "zero", "tools", "system", "log", "settings")
+
+CATEGORY_TITLES = {
+    "ko": {"clock": "시계", "sound": "소리", "commands": "소리 명령", "gpio": "GPIO", "stats": "핀 통계",
+           "zero": "제로", "tools": "도구", "system": "시스템", "log": "기록", "settings": "설정"},
+    "zh": {"clock": "时钟", "sound": "声音", "commands": "声音命令", "gpio": "GPIO", "stats": "引脚统计",
+           "zero": "Zero", "tools": "工具", "system": "系统", "log": "记录", "settings": "设置"},
+}
+
+
+@dataclass(frozen=True)
+class AppId:
+    app_id: str
+    category: str
+    icon: str
+    ko: str
+    zh: str
+    stage: int          # 만드는 단계 (설계 §25). 아직 안 만든 앱은 "준비 중" 화면
+
+
+APPS: tuple[AppId, ...] = (
+    # 시계 7
+    AppId("faces", "clock", "faces", "시계 모양", "表盘", 2),
+    AppId("alarm", "clock", "alarm", "알람", "闹钟", 2),
+    AppId("timer", "clock", "timer", "타이머", "计时器", 2),
+    AppId("stopwatch", "clock", "stopwatch", "스톱워치", "秒表", 2),
+    AppId("pomodoro", "clock", "pomodoro", "뽀모도로", "番茄钟", 2),
+    AppId("worldclock", "clock", "globe", "세계 시각", "世界时间", 2),
+    AppId("calendar", "clock", "calendar", "달력", "日历", 2),
+    # 소리 14
+    AppId("freq", "sound", "wave", "주파수", "频率", 1),
+    AppId("tuner", "sound", "tuner", "튜너", "调音器", 3),
+    AppId("chord", "sound", "chord", "화음 보기", "和弦识别", 3),
+    AppId("bpm", "sound", "beat", "박자 찾기", "节拍检测", 3),
+    AppId("spectrum", "sound", "bars", "스펙트럼", "频谱", 1),
+    AppId("spectrogram", "sound", "waterfall", "스펙트로그램", "频谱瀑布", 3),
+    AppId("scope", "sound", "scope", "오실로스코프", "示波器", 3),
+    AppId("eye", "sound", "eye", "매직아이", "电眼", 1),
+    AppId("vu", "sound", "vu", "VU 미터", "VU 表", 3),
+    AppId("noise", "sound", "noise", "소음계", "噪音计", 3),
+    AppId("pitchgraph", "sound", "graph", "음높이 그래프", "音高曲线", 3),
+    AppId("piano", "sound", "piano", "피아노", "钢琴", 3),
+    AppId("recorder", "sound", "rec", "되감기 녹음기", "回放录音机", 3),
+    AppId("singalong", "sound", "mic", "따라 부르기", "跟唱", 3),
+    # 소리 명령 6
+    AppId("notes", "commands", "note", "음 명령표", "音符命令", 2),
+    AppId("melody", "commands", "melody", "멜로디 명령", "旋律命令", 2),
+    AppId("clap", "commands", "clap", "박수", "拍手", 2),
+    AppId("knock", "commands", "knock", "비밀 박자", "暗号节奏", 2),
+    AppId("morse", "commands", "morse", "모스 부호", "摩尔斯电码", 2),
+    AppId("binds", "commands", "link", "연결 목록", "绑定列表", 2),
+    # GPIO 12
+    AppId("pins", "gpio", "pin", "핀 목록", "引脚列表", 1),
+    AppId("pinmap", "gpio", "header", "핀맵", "引脚图", 1),
+    AppId("scenes", "gpio", "scene", "장면", "场景", 1),
+    AppId("schedules", "gpio", "schedule", "핀 예약", "引脚定时", 1),
+    AppId("inputmon", "gpio", "logic", "입력 모니터", "输入监视", 5),
+    AppId("pulse", "gpio", "pulse", "펄스 카운터", "脉冲计数", 1),
+    AppId("blink", "gpio", "blink", "깜빡이", "闪烁", 5),
+    AppId("servo", "gpio", "servo", "서보", "舵机", 5),
+    AppId("play", "gpio", "piano", "연주", "演奏", 5),
+    AppId("fan", "gpio", "fan", "팬", "风扇", 1),
+    AppId("i2c", "gpio", "chip", "I2C 스캐너", "I2C 扫描", 5),
+    AppId("onewire", "gpio", "thermo", "1-Wire 온도", "1-Wire 温度", 5),
+    # 핀 통계 5
+    AppId("dashboard", "stats", "grid", "핀 대시보드", "引脚仪表板", 1),
+    AppId("timeline", "stats", "logic", "핀 타임라인", "引脚时间线", 1),
+    AppId("week", "stats", "week", "7일 통계", "7 天统计", 1),
+    AppId("ranking", "stats", "rank", "활동 순위", "活跃排行", 1),
+    AppId("pinlog", "stats", "list", "핀 기록", "引脚记录", 1),
+    # 제로 5
+    AppId("zstatus", "zero", "zero", "제로 상태", "Zero 状态", 4),
+    AppId("zpins", "zero", "pin", "제로 핀", "Zero 引脚", 4),
+    AppId("zpinmap", "zero", "header", "제로 핀맵", "Zero 引脚图", 4),
+    AppId("zsensors", "zero", "thermo", "제로 센서", "Zero 传感器", 4),
+    AppId("zpower", "zero", "power", "제로 전원", "Zero 电源", 4),
+    # 도구 10
+    AppId("metronome", "tools", "metronome", "메트로놈", "节拍器", 5),
+    AppId("media", "tools", "media", "미디어", "媒体", 5),
+    AppId("flashlight", "tools", "light", "손전등", "手电筒", 5),
+    AppId("dice", "tools", "dice", "주사위", "骰子", 5),
+    AppId("counter", "tools", "counter", "카운터", "计数器", 5),
+    AppId("reaction", "tools", "bolt", "반응 속도", "反应速度", 5),
+    AppId("paint", "tools", "paint", "그림판", "画板", 5),
+    AppId("life", "tools", "life", "생명 게임", "生命游戏", 5),
+    AppId("saver", "tools", "star", "화면 보호기", "屏幕保护", 5),
+    AppId("lcdtest", "tools", "test", "LCD 테스트", "LCD 测试", 5),
+    # 시스템 6
+    AppId("sysinfo", "system", "info", "시스템 정보", "系统信息", 5),
+    AppId("cpugraph", "system", "graph", "CPU 그래프", "CPU 曲线", 5),
+    AppId("network", "system", "net", "네트워크", "网络", 5),
+    AppId("power", "system", "volt", "전원 상태", "电源状态", 5),
+    AppId("procs", "system", "list", "프로세스", "进程", 5),
+    AppId("powermenu", "system", "power", "전원 메뉴", "电源菜单", 5),
+    # 기록 2
+    AppId("recent", "log", "list", "최근 일", "最近事件", 5),
+    AppId("today", "log", "rank", "오늘 통계", "今日统计", 5),
+    # 설정 2
+    AppId("settings", "settings", "gear", "설정 목록", "设置列表", 1),
+    AppId("about", "settings", "info", "정보", "关于", 5),
+)
+
+# 메뉴에 없는 화면: 홈(시계), 메인 메뉴, 묶음 메뉴, 핀 상세 등
+SPECIAL_TITLES = {
+    "home": ("시계", "时钟"),
+    "menu": ("메뉴", "菜单"),
+    "pindetail": ("핀 상세", "引脚详情"),
+    "schedit": ("예약 고치기", "编辑定时"),
+}
+
+APP_IDS = tuple(a.app_id for a in APPS)
+_BY_ID = {a.app_id: a for a in APPS}
+FAVORITE_IDS = ("home",) + APP_IDS          # 즐겨찾기에 넣을 수 있는 화면
+DEFAULT_FAVORITES = ("home", "freq", "spectrum", "eye", "settings")
+
+
+def app(app_id: str) -> AppId | None:
+    return _BY_ID.get(app_id)
+
+
+def apps_in(category: str) -> list[AppId]:
+    return [a for a in APPS if a.category == category]
+
+
+def title(app_id: str, lang: str) -> str:
+    zh = lang == "zh"
+    if app_id.startswith("cat:"):
+        return CATEGORY_TITLES["zh" if zh else "ko"].get(app_id[4:], app_id)
+    if app_id in SPECIAL_TITLES:
+        return SPECIAL_TITLES[app_id][1 if zh else 0]
+    a = _BY_ID.get(app_id)
+    if a is None:
+        return app_id
+    return a.zh if zh else a.ko

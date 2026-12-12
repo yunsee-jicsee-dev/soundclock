@@ -123,3 +123,22 @@ def test_sector_quarter_is_top_right(cores):
 def test_fallback_when_lib_missing(tmp_path):
     with pytest.warns(UserWarning):
         assert load_core("c", lib_path=tmp_path / "none.so").name == "numpy"
+
+
+def test_line_matches_and_includes_endpoints(cores):
+    c, n = cores
+    rng = np.random.default_rng(7)
+    for _ in range(300):
+        x0, y0, x1, y1 = (int(v) for v in rng.integers(-40, 200, 4))
+        col = int(rng.integers(1, 65536))
+        a, b = np.zeros((128, 160), np.uint16), np.zeros((128, 160), np.uint16)
+        c.line(a, x0, y0, x1, y1, col)
+        n.line(b, x0, y0, x1, y1, col)
+        assert np.array_equal(a, b)
+    for core in cores:
+        fb = np.zeros((128, 160), np.uint16)
+        core.line(fb, 3, 4, 20, 9, 7)
+        assert fb[4, 3] == 7 and fb[9, 20] == 7
+        fb[:] = 0
+        core.line(fb, 10, 5, 10, 15, 1)
+        assert int(fb[:, 10].sum()) == 11 and int(fb.sum()) == 11

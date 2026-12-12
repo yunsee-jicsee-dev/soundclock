@@ -24,6 +24,7 @@ class CCore:
             "lc_blit_mask": [_U16, _I, _I, _I, _I, _U8, _I, _I, _C],
             "lc_bars": [_U16, _I, _I, _I, _I, _I, _I, _I, _I, _U8, _U8, _C, _C, _C],
             "lc_sector": [_U16, _I, _I, _I, _I, _I, _I, _I, _I, _C],
+            "lc_line": [_U16, _I, _I, _I, _I, _I, _I, _C],
             "lc_compose_h": [_U16, _U16, _U16, _I, _I, _I],
             "lc_crossfade": [_U16, _U16, _U16, _I, _I],
             "lc_pack_be": [_U16, _U8, _I],
@@ -69,6 +70,10 @@ class CCore:
     def sector(self, fb, cx16, cy16, rin16, rout16, a0_mdeg, a1_mdeg, c):
         fw, fh = self._hw(fb)
         self._lib.lc_sector(fb, fw, fh, cx16, cy16, rin16, rout16, a0_mdeg, a1_mdeg, c)
+
+    def line(self, fb, x0, y0, x1, y1, c):
+        fw, fh = self._hw(fb)
+        self._lib.lc_line(fb, fw, fh, x0, y0, x1, y1, c)
 
     def compose_h(self, dst, a, b, offset):
         w, h = self._hw(dst)

@@ -13,6 +13,9 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from .appids import DEFAULT_FAVORITES, FAVORITE_IDS
+from .gpio.spec import GpioConfig, parse_gpio, GPIO_SECTIONS
+
 NOTE_LETTERS = ("C", "D", "E", "F", "G", "A", "B")
 DEFAULT_KEYS = {"C": "F13", "D": "F14", "E": "F15", "F": "F16", "G": "F17", "A": "F18", "B": "F19"}
 F_KEYS = tuple(f"F{n}" for n in range(13, 25))
@@ -64,6 +67,8 @@ class UiConfig:
     toggle_keys: tuple = ("KEY_SCROLLLOCK", "KEY_PAUSE")
     lcd_mode_timeout_s: float = 60.0
     language: str = "ko"
+    favorites: tuple = DEFAULT_FAVORITES
+    idle_home_s: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -72,6 +77,7 @@ class Config:
     audio: AudioConfig = field(default_factory=AudioConfig)
     notes: NotesConfig = field(default_factory=NotesConfig)
     ui: UiConfig = field(default_factory=UiConfig)
+    gpio: GpioConfig = field(default_factory=GpioConfig)
 
 
 DEFAULT_CONFIG_TOML = """\
@@ -125,6 +131,61 @@ auto_page = true     # 소리가 나면 주파수 화면으로 자동 전환
 toggle_keys = ["KEY_SCROLLLOCK", "KEY_PAUSE"]
 lcd_mode_timeout_s = 60.0
 language = "ko"      # "ko" = 한국어, "zh" = 中文(简体) — LCD 설정 화면에서도 바꿀 수 있어요
+favorites = ["home", "freq", "spectrum", "eye", "settings"]   # ←→로 넘기는 즐겨찾기 (숫자키 1~9)
+idle_home_s = 30.0   # 메뉴를 이만큼(초) 그냥 두면 홈으로
+
+# ── GPIO (아래는 전부 예시 주석이라, 그대로 두면 아무 핀도 건드리지 않아요) ──
+[gpio]
+enabled = true       # false면 GPIO를 전혀 건드리지 않음
+
+# [gpio.pins.lamp]   # 이름: 영문 소문자·숫자·_ (터미널 명령에 씀)
+# pin = 17           # BCM 번호 (2~27). LCD 핀(7~11, 24, 25)과 23번은 잠겨 있어요
+# mode = "out"       # out · pwm · in · count · servo · buzzer
+# label = "전등"
+# active_high = true # false = 0V일 때 켜짐 (릴레이 보드에 많음)
+# initial = false
+# follow = "level"   # 소리 따라가기: level · voiced
+# watts = 9.0        # 켜졌을 때 전력(W) → 전력 추정
+# auto_off_min = 30  # 이 시간(분) 넘게 켜져 있으면 저절로 끔
+# warn_on_min = 120  # 이 시간(분) 넘게 켜져 있으면 알림만
+
+# [gpio.pins.door]
+# pin = 27
+# mode = "in"
+# pull = "up"        # up · down · none
+# bounce_ms = 30
+
+# [gpio.pins.flow]
+# pin = 22
+# mode = "count"     # 펄스 세기
+# edge = "rising"    # rising · falling · both
+# per_unit = 450     # 펄스 450개 = 1 unit
+# unit = "L"
+# per_rev = 2        # 팬 회전계면 한 바퀴 펄스 수 → RPM
+
+[buttons]            # LCD 조작 버튼 (GPIO 번호, -1 = 없음)
+up = -1
+down = -1
+left = -1
+right = -1
+ok = -1
+back = -1
+pull = "up"          # 버튼을 GND에 연결했으면 up
+long_s = 1.0
+
+# [fan]
+# pin = "fan"        # [gpio.pins]의 이름 (out 또는 pwm)
+# on_c = 60.0
+# off_c = 50.0
+
+[stats]
+pinlog = true        # 날짜별 핀 기록 파일(CSV)
+keep_days = 7
+
+# [scene.movie]
+# label = "영화"
+# pins = { lamp = "off", led = "20%" }
+# fade_s = 2.0
 """
 
 
@@ -160,6 +221,20 @@ def _string(v):
     return (isinstance(v, str), v)
 
 
+def _favorites(v):
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        return (False, v)
+    out: list[str] = []
+    for x in v:
+        if x in FAVORITE_IDS and x not in out:
+            out.append(x)
+    if not out or len(out) != len(v):
+        return (False, v)
+    if "home" not in out:
+        out.insert(0, "home")
+    return (True, tuple(out[:9]))
+
+
 def _toggle_keys(v):
     ok = (isinstance(v, list) and len(v) > 0
           and all(isinstance(k, str) and KEY_NAME_RE.match(k) for k in v))
@@ -190,6 +265,7 @@ _SCHEMA = {
     "ui": (UiConfig, {
         "clock_24h": _bool, "auto_page": _bool, "toggle_keys": _toggle_keys,
         "lcd_mode_timeout_s": _positive, "language": _choice("ko", "zh"),
+        "favorites": _favorites, "idle_home_s": _num_range(5.0, 3600.0),
     }),
 }
 
@@ -267,9 +343,11 @@ def load_config(path: Path) -> tuple[Config, list[str]]:
         return Config(), [f"설정 파일을 읽을 수 없어서 기본값을 써요: {e}"]
     warns: list[str] = []
     for name in data:
-        if name not in _SCHEMA:
+        if name not in _SCHEMA and name not in GPIO_SECTIONS:
             warns.append(f"모르는 설정 묶음 [{name}]이 있어서 무시해요.")
     parts = {name: _parse_section(name, data[name], warns) for name in _SCHEMA if name in data}
+    lcd = parts.get("lcd", LcdConfig())
+    parts["gpio"] = parse_gpio(data, lcd, warns)
     return Config(**parts), warns
 
 
@@ -292,6 +370,9 @@ class State:
     auto_page: bool = True
     backlight: bool = True
     language: str = "ko"
+    fan_mode: str = "auto"
+    schedules: list = field(default_factory=list)
+    pinlog_on: bool = True
 
     @classmethod
     def from_config(cls, cfg: Config) -> "State":
@@ -299,14 +380,31 @@ class State:
                    auto_page=cfg.ui.auto_page, language=cfg.ui.language)
 
 
+def valid_schedule(d) -> bool:
+    """핀 예약 하나(dict)가 올바른지. 상태 파일과 LCD 편집기가 같이 쓴다."""
+    return (isinstance(d, dict)
+            and _is_int(d.get("hh")) and 0 <= d["hh"] <= 23
+            and _is_int(d.get("mm")) and 0 <= d["mm"] <= 59
+            and isinstance(d.get("days"), list) and len(d["days"]) == 7
+            and all(isinstance(x, bool) for x in d["days"])
+            and isinstance(d.get("target"), str) and 0 < len(d["target"]) <= 40
+            and isinstance(d.get("action"), str) and 0 < len(d["action"]) <= 20
+            and isinstance(d.get("enabled"), bool))
+
+
+MAX_SCHEDULES = 10
+
 _STATE_CHECKS = {
-    "theme": lambda v: _is_int(v) and 0 <= v <= 2,
-    "page": lambda v: _is_int(v) and 0 <= v <= 4,
+    "theme": lambda v: _is_int(v) and 0 <= v <= 6,
+    "page": lambda v: _is_int(v) and 0 <= v <= 8,
     "source": lambda v: v in ("mic", "desktop"),
     "notes_enabled": lambda v: isinstance(v, bool),
     "auto_page": lambda v: isinstance(v, bool),
     "backlight": lambda v: isinstance(v, bool),
     "language": lambda v: v in ("ko", "zh"),
+    "fan_mode": lambda v: v in ("auto", "on", "off"),
+    "schedules": lambda v: isinstance(v, list),
+    "pinlog_on": lambda v: isinstance(v, bool),
 }
 
 
@@ -321,6 +419,7 @@ def load_state(path: Path, cfg: Config) -> State:
     for f in fields(State):
         if f.name in data and _STATE_CHECKS[f.name](data[f.name]):
             setattr(state, f.name, data[f.name])
+    state.schedules = [d for d in state.schedules if valid_schedule(d)][:MAX_SCHEDULES]
     return state
 
 

@@ -113,7 +113,10 @@ def test_toggle_routes_commands_and_forwards_other_keys():
     assert mgr.router.lcd_mode and k.grabbed and cmds == ["toggle"]
     k.queue = [ev("KEY_SCROLLLOCK", 0), ev("KEY_LEFT", 1), ev("KEY_LEFT", 0), ev("KEY_B", 1), ev("KEY_ESC", 1)]
     mgr.poll_once(0)
-    assert cmds == ["toggle", "left", "exit"] and not mgr.router.lcd_mode and not k.grabbed
+    # 2차: Esc는 "뒤로". 홈에서 조작 모드를 끌지는 앱이 정하고 on_mode(False)를 부른다
+    assert cmds == ["toggle", "left", "back"] and mgr.router.lcd_mode
+    mgr.on_mode(False)
+    assert not mgr.router.lcd_mode and not k.grabbed
     assert mgr.vk.log == [("emit", "KEY_SCROLLLOCK", 0), ("emit", "KEY_B", 1), ("release", ["KEY_B"])]
 
 

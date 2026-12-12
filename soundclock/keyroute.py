@@ -11,8 +11,10 @@ from enum import Enum
 
 ARROWS = {"KEY_LEFT": "left", "KEY_RIGHT": "right", "KEY_UP": "up", "KEY_DOWN": "down"}
 ENTER_KEYS = ("KEY_ENTER", "KEY_KPENTER")
-EXIT_KEY = "KEY_ESC"
-NUMBER_PAGES = {**{f"KEY_{i}": i - 1 for i in range(1, 6)}, **{f"KEY_KP{i}": i - 1 for i in range(1, 6)}}
+BACK_KEY = "KEY_ESC"            # 2차: "뒤로" (홈에서는 조작 모드 끝 — 앱이 판단)
+EXIT_KEY = BACK_KEY
+NUMBER_PAGES = {**{f"KEY_{i}": i - 1 for i in range(1, 10)}, **{f"KEY_KP{i}": i - 1 for i in range(1, 10)}}
+ZERO_KEYS = ("KEY_0", "KEY_KP0")
 
 
 @dataclass(frozen=True)
@@ -31,7 +33,8 @@ class Act(Enum):
 @dataclass(frozen=True)
 class Route:
     act: Act
-    command: str | None = None     # "toggle", "left", "right", "up", "down", "enter", "exit", "page0"~"page4"
+    command: str | None = None     # "toggle", "left", "right", "up", "down", "enter", "back", "zero",
+                                   # "page0"~"page8", 방향키 반복은 "up:rep"처럼, 시간 초과는 "exit"
 
 
 class KeyRouter:
@@ -66,10 +69,12 @@ class KeyRouter:
         return Route(Act.FORWARD)
 
     def _is_lcd_key(self, code: str) -> bool:
-        return (code in self.toggle_keys or code in ARROWS or code in ENTER_KEYS or code == EXIT_KEY
-                or code in NUMBER_PAGES)
+        return (code in self.toggle_keys or code in ARROWS or code in ENTER_KEYS or code == BACK_KEY
+                or code in NUMBER_PAGES or code in ZERO_KEYS)
 
     def _lcd_command(self, ev: KeyEvent) -> str | None:
+        if ev.value == 2 and ev.code in ARROWS:
+            return f"{ARROWS[ev.code]}:rep"      # 받을지는 화면이 정한다
         if ev.value != 1:
             return None
         if ev.code in self.toggle_keys:
@@ -78,10 +83,12 @@ class KeyRouter:
             return ARROWS[ev.code]
         if ev.code in ENTER_KEYS:
             return "enter"
-        if ev.code == EXIT_KEY:
-            return "exit"
+        if ev.code == BACK_KEY:
+            return "back"
         if ev.code in NUMBER_PAGES:
             return f"page{NUMBER_PAGES[ev.code]}"
+        if ev.code in ZERO_KEYS:
+            return "zero"
         return None
 
     def tick(self, now: float) -> str | None:

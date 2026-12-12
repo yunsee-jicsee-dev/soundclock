@@ -114,6 +114,24 @@ class NumpyCore:
         blended = _blend(region, c, alpha)
         fb[py0:py1, px0:px1] = np.where(count > 0, blended, region)
 
+    def line(self, fb, x0, y0, x1, y1, c):
+        fh, fw = fb.shape
+        dx, sx = abs(x1 - x0), (1 if x0 < x1 else -1)
+        dy, sy = -abs(y1 - y0), (1 if y0 < y1 else -1)
+        err = dx + dy
+        while True:
+            if 0 <= x0 < fw and 0 <= y0 < fh:
+                fb[y0, x0] = c
+            if x0 == x1 and y0 == y1:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x0 += sx
+            if e2 <= dx:
+                err += dx
+                y0 += sy
+
     def compose_h(self, dst, a, b, offset):
         w = dst.shape[1]
         off = _clip(offset, 0, w)

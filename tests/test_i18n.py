@@ -9,7 +9,7 @@ from soundclock.render.pages import clock_text, date_text, setting_value_text
 def test_both_languages_have_the_same_keys():
     assert LANGS == ("ko", "zh") and set(S["ko"]) == set(S["zh"])
     for lang in LANGS:
-        assert len(S[lang]["pages"]) == 5 and len(S[lang]["settings"]) == 5 and len(S[lang]["themes"]) == 3
+        assert len(S[lang]["pages"]) == 5 and len(S[lang]["settings"]) == 5 and len(S[lang]["themes"]) == 7
     assert next_lang("ko") == "zh" and next_lang("zh") == "ko" and strings("xx") is S["ko"]
 
 

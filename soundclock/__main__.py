@@ -32,17 +32,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--test-pattern", action="store_true", help="LCD에 배선 확인용 색 막대를 보내고 끝냄")
     p.add_argument("--no-lcd", action="store_true", help="LCD 없이 실행")
     p.add_argument("--no-desktop", action="store_true", help="데스크톱 알림 카드 없이 실행")
+    p.add_argument("--no-gpio", action="store_true", help="GPIO를 건드리지 않고 실행 (핀 화면은 가짜 값)")
+    p.add_argument("--gallery", type=Path, metavar="DIR", help="모든 화면을 DIR에 PNG로 그리고 끝냄 (하드웨어 없이)")
+    p.add_argument("--lang", choices=("ko", "zh"), default="ko", help="--gallery 언어")
+    p.add_argument("--theme", type=int, default=0, choices=range(7), metavar="0~6", help="--gallery 테마")
     p.add_argument("--verbose", action="store_true", help="자세한 로그")
+    p.epilog = ("터미널 명령: python3 -m soundclock gpio [pinout|stats|log|<핀> <값>] · do <동작> · status")
     return p
 
 
+CLI_COMMANDS = ("gpio", "do", "status")
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in CLI_COMMANDS:
+        from .cli import main as cli_main
+        return cli_main(argv)
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.list_inputs:
         from .hw.audio import list_inputs_text
         print(list_inputs_text())
+        return 0
+    if args.gallery is not None:
+        from .gallery import render_gallery
+        from .render.core import load_core
+        from .render.text import FontBank
+        paths = render_gallery(args.gallery, load_core("c"), FontBank(FONTS_DIR), args.lang, args.theme)
+        print(f"{args.gallery}에 화면 PNG {len(paths) - 1}장과 sheet.png를 만들었어요.")
         return 0
     if args.sim is not None:
         from .sim import run_sim
@@ -105,6 +124,31 @@ def _open_keyboard(cfg, vk, on_command):
         return None
 
 
+def _open_gpio(cfg, state, no_gpio: bool, holder):
+    """GPIO 묶음. 무엇이 잘못돼도 프로그램은 계속 돈다 (가짜 백엔드 또는 None)."""
+    import time as _time
+    try:
+        from .gpio.hub import GpioHub
+        return GpioHub(cfg, state, no_gpio=no_gpio,
+                       ui=lambda c: holder["app"].handle_lcd_command(c, _time.monotonic()) if "app" in holder else None,
+                       notify=lambda t, b: holder["app"].on_gpio_notice(t, b) if "app" in holder else None)
+    except Exception as e:
+        log.error("GPIO를 시작하지 못해서 GPIO 없이 계속해요: %s", e)
+        return None
+
+
+def _open_ctl(app):
+    from .cli import ctl_handler
+    from .ctl import CtlServer, socket_path
+    try:
+        srv = CtlServer(socket_path(), ctl_handler(app))
+        srv.start()
+        return srv
+    except OSError as e:
+        log.warning("터미널 명령 소켓을 열지 못했어요: %s", e)
+        return None
+
+
 def run_app(args, cfg, core) -> int:
     from .analysis import RingBuffer
     from .app import App
@@ -121,11 +165,14 @@ def run_app(args, cfg, core) -> int:
     audio = AudioSource(RingBuffer(48000 * 2), get_mode=lambda: (state.source, cfg.audio.mic_match))
     holder = {}
     keyboard = _open_keyboard(cfg, vk, lambda cmd: holder["app"].on_key_command(cmd))
+    hub = _open_gpio(cfg, state, args.no_gpio, holder)
     app = App(cfg, state, state_path, display=display, audio=audio, keyboard=keyboard, vk=vk, notifier=notifier,
-              core=core, fonts=FontBank(FONTS_DIR))
+              core=core, fonts=FontBank(FONTS_DIR), hub=hub)
     holder["app"] = app
     app.start()
-    log.info("SOUND CLOCK 시작 (그리기: %s, 알림: %s)", core.name, type(notifier).__name__)
+    ctl_server = _open_ctl(app)
+    log.info("SOUND CLOCK 시작 (그리기: %s, 알림: %s, GPIO: %s)", core.name, type(notifier).__name__,
+             hub.gpio.backend.name + (f" — {hub.gpio.error}" if hub and hub.gpio.error else "") if hub else "없음")
     if isinstance(notifier, GtkNotifier):
         from gi.repository import GLib
         loop = GLib.MainLoop()
@@ -145,6 +192,8 @@ def run_app(args, cfg, core) -> int:
         while not done.is_set():
             done.wait(1.0)
         app.stop()
+    if ctl_server is not None:
+        ctl_server.stop()
     log.info("SOUND CLOCK 끝")
     return 0
 

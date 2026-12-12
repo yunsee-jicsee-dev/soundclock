@@ -13,6 +13,7 @@ void lc_bars(uint16_t *fb, int w, int h, int x, int y, int bw, int gap, int maxh
              const uint8_t *levels, const uint8_t *peaks, uint16_t c_bar, uint16_t c_peak, uint16_t c_dim);
 void lc_sector(uint16_t *fb, int w, int h, int cx16, int cy16, int rin16, int rout16,
                int a0_mdeg, int a1_mdeg, uint16_t c);
+void lc_line(uint16_t *fb, int w, int h, int x0, int y0, int x1, int y1, uint16_t c);
 void lc_compose_h(uint16_t *dst, const uint16_t *a, const uint16_t *b, int w, int h, int offset);
 void lc_crossfade(uint16_t *dst, const uint16_t *a, const uint16_t *b, int n, int alpha);
 void lc_pack_be(const uint16_t *src, uint8_t *out, int n);
