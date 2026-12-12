@@ -1,0 +1,353 @@
+"""LCD 화면 상태: 페이지 넘김·토스트·자동 전환·크로스페이드·막대 부드럽게·각종 모션 효과.
+
+LCD 스레드에서만 쓴다. 애니메이션은 프레임마다 잘라 낸 dt(최대 0.1초)를 쌓아서 돌리고,
+벽시계(wall)는 시계 페이지 표시에만 쓴다 — 부팅 뒤 NTP로 시간이 튀어도 모션은 튀지 않는다.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import datetime
+
+import numpy as np
+
+from .. import dsp
+from ..analysis import AnalysisFrame
+from ..config import State, UiConfig
+from ..i18n import next_lang, strings
+from .pages import (H, PAGE_NAMES, SETTINGS_ITEMS, W, View, clock_text, render_badge, render_frame_flash,
+                    render_intro, render_page, render_toast, setting_value_text)
+from .themes import THEMES
+
+SLIDE_S = 0.38
+TOAST_IN_S = 0.25
+TOAST_HOLD_S = 1.6
+TOAST_OUT_S = 0.3
+FADE_S = 0.2
+AUTO_ON_S = 1.0
+AUTO_OFF_S = 10.0
+MANUAL_HOLD_S = 30.0
+PEAK_FALL = 0.5
+SEL_S = 0.18            # 설정 선택 막대가 미끄러지는 시간
+ROLL_S = 0.24           # 값이 굴러 바뀌는 시간
+FLASH_S = 0.35          # Enter 번쩍임
+DIGIT_FADE_S = 0.4      # 닉시 숫자 크로스페이드
+BADGE_S = 0.22          # "조작" 배지 들어오고 나가기
+MODE_FLASH_S = 0.45     # 조작 모드 켤 때 테두리 번쩍임
+INTRO_S = 0.9           # 켤 때 CRT 효과
+PARALLAX = 0.35         # 넘길 때 나가는 화면은 이 비율만큼만 움직임(깊이감)
+
+MAX_DT = 0.1
+MAX_TOASTS = 3
+TOAST_TOP, TOAST_HIDDEN = 4, -30
+CLOCK_PAGE, FREQ_PAGE, SETTINGS_PAGE = 0, 1, PAGE_NAMES.index("설정")
+N_BANDS = 32
+
+
+@dataclass(frozen=True)
+class SettingsChange:
+    key: str          # "theme", "source", "notes_enabled", "auto_page", "backlight", "language"
+    value: object
+
+
+@dataclass
+class Toast:
+    title: str
+    body: str
+
+
+def _clamp01(p: float) -> float:
+    return 0.0 if p < 0 else (1.0 if p > 1 else p)
+
+
+def _ease_out(p: float) -> float:
+    return 1.0 - (1.0 - _clamp01(p)) ** 3
+
+
+def _ease_in(p: float) -> float:
+    return _clamp01(p) ** 3
+
+
+def _ease_out_back(p: float, s: float = 1.2) -> float:
+    """살짝 지나쳤다가 돌아오는 부드러운 튕김."""
+    x = _clamp01(p) - 1.0
+    return 1.0 + (s + 1.0) * x ** 3 + s * x ** 2
+
+
+class ScreenController:
+    def __init__(self, core, fonts, state: State, ui: UiConfig, intro: bool = False):
+        self.core, self.fonts, self.state, self.ui = core, fonts, state, ui
+        self.sliding = False
+        self.slide_offset = 0
+        self._slide_elapsed = 0.0
+        self._slide_from = state.page
+        self._slide_dir = 1
+        self._slide_started = -math.inf      # nav를 막을지 판단하는 데만 쓰는 monotonic 시각
+        self.toasts: list[Toast] = []
+        self._toast_elapsed = 0.0
+        self.toast_y = TOAST_HIDDEN
+        self.settings_sel = 0
+        self._sel_from = self._sel_to = 0.0
+        self._sel_elapsed = SEL_S
+        self.rolls: dict[str, list] = {}     # key → [예전 글자, 지난 시간]
+        self._last_values: dict[str, str] = {}
+        self._flash_elapsed = FLASH_S
+        self._last_digits: str | None = None
+        self._digit_prev: str | None = None
+        self._digit_elapsed = DIGIT_FADE_S
+        self.lcd_mode = False
+        self._badge_elapsed = BADGE_S
+        self._mode_flash_elapsed = MODE_FLASH_S
+        self._intro_elapsed = 0.0 if intro else INTRO_S
+        self.last_dt = 0.0
+        self._last_now: float | None = None
+        self.bars_level = np.zeros(N_BANDS)
+        self.peaks = np.zeros(N_BANDS)
+        self._eye = np.zeros(1)
+        self._fade_from: tuple[int, str] | None = None     # (테마, 언어)
+        self._fade_elapsed = 0.0
+        self._last_lang = state.language
+        self._voiced_s = 0.0
+        self._quiet_s = 0.0
+        self._since_manual = math.inf
+        self._auto_entered = False
+        self._page_a, self._page_b, self._theme_a, self._theme_b, self._out = (
+            np.zeros((H, W), np.uint16) for _ in range(5))
+
+    # ── 읽기용 ────────────────────────────────────────────────────────
+    @property
+    def sel_pos(self) -> float:
+        p = _ease_out(self._sel_elapsed / SEL_S)
+        return self._sel_to if p >= 1 else self._sel_from + (self._sel_to - self._sel_from) * p
+
+    @property
+    def flash(self) -> float:
+        return 0.0 if self._flash_elapsed >= FLASH_S else 1.0 - _ease_out(self._flash_elapsed / FLASH_S)
+
+    # ── 입력 ──────────────────────────────────────────────────────────
+    def nav(self, delta: int, now: float) -> None:
+        """좌우 넘김. 넘김이 시작된 지 SLIDE_S가 안 됐으면 무시."""
+        if delta == 0 or self._blocked(now):
+            return
+        self._start_slide((self.state.page + delta) % len(PAGE_NAMES), 1 if delta > 0 else -1, now)
+        self._manual()
+
+    def goto(self, page: int, now: float) -> None:
+        """숫자키: 그 화면으로 바로. 오른쪽에 있으면 오른쪽에서, 왼쪽에 있으면 왼쪽에서 들어온다."""
+        page %= len(PAGE_NAMES)
+        if page == self.state.page or self._blocked(now):
+            return
+        self._start_slide(page, 1 if page > self.state.page else -1, now)
+        self._manual()
+
+    def _blocked(self, now: float) -> bool:
+        return self.sliding and now - self._slide_started < SLIDE_S
+
+    def _manual(self) -> None:
+        self._since_manual = 0.0
+        self._auto_entered = False
+
+    def up_down(self, delta: int, now: float) -> SettingsChange | None:
+        if self.state.page == SETTINGS_PAGE:
+            self._sel_from = self.sel_pos
+            self.settings_sel = (self.settings_sel + delta) % len(SETTINGS_ITEMS)
+            self._sel_to = float(self.settings_sel)
+            self._sel_elapsed = 0.0
+            return None
+        old = self.state.theme
+        new = (old + delta) % len(THEMES)
+        self._fade_from, self._fade_elapsed = (old, self.state.language), 0.0
+        self.state.theme = new
+        s = strings(self.state.language)
+        self.toast(s["theme_changed"], s["themes"][new], now)
+        return SettingsChange("theme", new)
+
+    def enter(self, now: float) -> SettingsChange | None:
+        """설정 페이지에서 고른 항목의 다음 값. state는 바꾸지 않는다(앱이 적용)."""
+        if self.state.page != SETTINGS_PAGE:
+            return None
+        self._flash_elapsed = 0.0
+        key = SETTINGS_ITEMS[self.settings_sel]
+        if key == "source":
+            return SettingsChange(key, "desktop" if self.state.source == "mic" else "mic")
+        if key == "language":
+            return SettingsChange(key, next_lang(self.state.language))
+        return SettingsChange(key, not getattr(self.state, key))
+
+    def toast(self, title: str, body: str, now: float) -> None:
+        self.toasts.append(Toast(title, body))
+        if len(self.toasts) > MAX_TOASTS:
+            del self.toasts[0]               # 가장 오래된 것(지금 보이는 것)을 버리고 다음 것을 처음부터
+            self._toast_elapsed = 0.0
+
+    def set_lcd_mode(self, on: bool) -> None:
+        on = bool(on)
+        if on != self.lcd_mode:
+            self._badge_elapsed = 0.0
+            if on:
+                self._mode_flash_elapsed = 0.0
+        self.lcd_mode = on
+
+    # ── 프레임 ────────────────────────────────────────────────────────
+    def frame(self, now: float, wall: datetime, analysis: AnalysisFrame | None,
+              hold_progress: float, mic_missing: bool) -> np.ndarray:
+        """보낼 프레임버퍼 (128, 160) uint16. 버퍼는 다음 프레임에 다시 쓰이니 보관하려면 복사할 것."""
+        dt = 0.0 if self._last_now is None else min(MAX_DT, max(0.0, now - self._last_now))
+        self._last_now = now
+        self.last_dt = dt
+        self._advance(dt, analysis, now, wall)
+        args = (wall, analysis, hold_progress, mic_missing)
+        theme = THEMES[self.state.theme]
+        if self._fade_from is not None:
+            ft, fl = self._fade_from
+            self._compose(self._theme_a, THEMES[ft], fl, *args)
+            self._compose(self._theme_b, theme, self.state.language, *args)
+            alpha = int(round(min(1.0, self._fade_elapsed / FADE_S) * 255))
+            self.core.crossfade(self._out, self._theme_a, self._theme_b, alpha)
+        else:
+            self._compose(self._out, theme, self.state.language, *args)
+        if self._intro_elapsed < INTRO_S:
+            render_intro(self.core, self._out, theme, self._intro_elapsed / INTRO_S)
+        return self._out
+
+    def _start_slide(self, target: int, direction: int, now: float) -> None:
+        self._slide_from = self.state.page
+        self.state.page = target
+        self._slide_dir = direction
+        self._slide_elapsed = 0.0
+        self._slide_started = now
+        self.sliding = True
+        self.slide_offset = 0
+
+    def _advance(self, dt: float, analysis: AnalysisFrame | None, now: float, wall: datetime) -> None:
+        if self.sliding:
+            self._slide_elapsed += dt
+            if self._slide_elapsed >= SLIDE_S:
+                self.sliding, self.slide_offset = False, W
+            else:
+                self.slide_offset = int(round(_ease_out(self._slide_elapsed / SLIDE_S) * W))
+
+        if self.toasts:
+            self._toast_elapsed += dt
+            if self._toast_elapsed >= TOAST_IN_S + TOAST_HOLD_S + TOAST_OUT_S:
+                self.toasts.pop(0)
+                self._toast_elapsed = 0.0
+        self.toast_y = self._toast_position()
+
+        if self.state.language != self._last_lang:          # 언어가 바뀌면 크로스페이드
+            self._fade_from, self._fade_elapsed = (self.state.theme, self._last_lang), 0.0
+            self._last_lang = self.state.language
+            self._last_values = {}
+        if self._fade_from is not None:
+            self._fade_elapsed += dt
+            if self._fade_elapsed >= FADE_S:
+                self._fade_from = None
+
+        self._sel_elapsed += dt
+        self._flash_elapsed += dt
+        self._badge_elapsed += dt
+        self._mode_flash_elapsed += dt
+        self._intro_elapsed += dt
+        self._advance_rolls(dt)
+        self._advance_digits(dt, wall)
+
+        target = np.asarray(analysis.bands, dtype=np.float64) if analysis is not None else np.zeros(N_BANDS)
+        dsp.smooth(target, self.bars_level, dt)
+        self.peaks = np.maximum(self.bars_level, self.peaks - PEAK_FALL * dt)
+        dsp.smooth(np.array([analysis.overall if analysis is not None else 0.0]), self._eye, dt)
+
+        self._since_manual += dt
+        if analysis is not None and analysis.voiced:
+            self._voiced_s, self._quiet_s = self._voiced_s + dt, 0.0
+        else:
+            self._voiced_s, self._quiet_s = 0.0, self._quiet_s + dt
+        if not self.state.auto_page or self.sliding:
+            return
+        if (self.state.page == CLOCK_PAGE and self._voiced_s >= AUTO_ON_S
+                and self._since_manual >= MANUAL_HOLD_S):
+            self._start_slide(FREQ_PAGE, 1, now)
+            self._auto_entered = True
+        elif self.state.page == FREQ_PAGE and self._auto_entered and self._quiet_s >= AUTO_OFF_S:
+            self._start_slide(CLOCK_PAGE, -1, now)
+            self._auto_entered = False
+
+    def _advance_rolls(self, dt: float) -> None:
+        for key in list(self.rolls):
+            self.rolls[key][1] += dt
+            if self.rolls[key][1] >= ROLL_S:
+                del self.rolls[key]
+        for key in SETTINGS_ITEMS:
+            text = setting_value_text(key, self.state)
+            old = self._last_values.get(key)
+            if old is not None and old != text:
+                self.rolls[key] = [old, 0.0]
+            self._last_values[key] = text
+
+    def _advance_digits(self, dt: float, wall: datetime) -> None:
+        self._digit_elapsed += dt
+        digits = clock_text(wall, self.ui.clock_24h, self.state.language)[1]
+        if self._last_digits is not None and digits != self._last_digits:
+            self._digit_prev, self._digit_elapsed = self._last_digits, 0.0
+        self._last_digits = digits
+
+    def _toast_position(self) -> int:
+        if not self.toasts:
+            return TOAST_HIDDEN
+        t = self._toast_elapsed
+        span = TOAST_TOP - TOAST_HIDDEN
+        if t < TOAST_IN_S:
+            return int(round(TOAST_HIDDEN + span * _ease_out_back(t / TOAST_IN_S)))
+        if t < TOAST_IN_S + TOAST_HOLD_S:
+            return TOAST_TOP
+        return int(round(TOAST_TOP - span * _ease_in((t - TOAST_IN_S - TOAST_HOLD_S) / TOAST_OUT_S)))
+
+    def _view(self, theme, lang, wall, analysis, hold_progress, mic_missing) -> View:
+        fading = self._digit_prev is not None and self._digit_elapsed < DIGIT_FADE_S
+        return View(wall=wall, frame=analysis, bars=self.bars_level, peaks=self.peaks, eye=float(self._eye[0]),
+                    hold_progress=hold_progress, lcd_mode=self.lcd_mode, mic_missing=mic_missing,
+                    clock_24h=self.ui.clock_24h, theme=theme, state=self.state, settings_sel=self.settings_sel,
+                    lang=lang, sel_y=self.sel_pos,
+                    rolls={k: (old, e / ROLL_S) for k, (old, e) in self.rolls.items()},
+                    flash=self.flash, clock_prev=self._digit_prev if fading else None,
+                    clock_fade=_ease_out(self._digit_elapsed / DIGIT_FADE_S) if fading else 1.0)
+
+    def _compose(self, dst: np.ndarray, theme, lang, wall, analysis, hold_progress, mic_missing) -> None:
+        view = self._view(theme, lang, wall, analysis, hold_progress, mic_missing)
+        if self.sliding:
+            render_page(self.core, self.fonts, self._page_a, self._slide_from, view)
+            render_page(self.core, self.fonts, self._page_b, self.state.page, view)
+            self._compose_slide(dst, self._page_a, self._page_b, theme)
+        else:
+            render_page(self.core, self.fonts, dst, self.state.page, view)
+        if self.toasts and self.toast_y > TOAST_HIDDEN:
+            render_toast(self.core, self.fonts, dst, self.toasts[0].title, self.toasts[0].body, self.toast_y,
+                         theme, lang)
+        if self.lcd_mode or self._badge_elapsed < BADGE_S:
+            p = self._badge_elapsed / BADGE_S
+            slide = (1.0 - _ease_out(p)) if self.lcd_mode else _ease_in(p)
+            render_badge(self.core, self.fonts, dst, theme, lang, slide)
+        if self._mode_flash_elapsed < MODE_FLASH_S:
+            render_frame_flash(self.core, dst, theme, 1.0 - _ease_out(self._mode_flash_elapsed / MODE_FLASH_S))
+
+    def _compose_slide(self, dst: np.ndarray, old: np.ndarray, new: np.ndarray, theme) -> None:
+        """새 화면이 덮으며 들어오고, 나가는 화면은 천천히 밀리며 어두워진다 + 경계에 빛 한 줄."""
+        off = self.slide_offset
+        e = off / W
+        s = int(round(off * PARALLAX))
+        if self._slide_dir > 0:
+            dst[:, W - off:] = new[:, :off]
+            dst[:, :W - off] = old[:, s:s + W - off]
+            out_x0, out_w, seam = 0, W - off, W - off
+            shadow = range(seam - 6, seam)
+        else:
+            dst[:, :off] = new[:, W - off:]
+            dst[:, off:] = old[:, off - s:W - s]
+            out_x0, out_w, seam = off, W - off, off
+            shadow = range(seam + 5, seam - 1, -1)
+        if out_w <= 0:
+            return
+        self.core.blend_rect(dst, out_x0, 0, out_w, H, 0x0000, int(round(e * 150)))
+        for k, x in enumerate(shadow):                       # 경계 쪽으로 갈수록 진한 그림자
+            self.core.blend_rect(dst, x, 0, 1, H, 0x0000, 20 + k * 18)
+        glow = int(round(180 * (1.0 - abs(2.0 * e - 1.0))))
+        self.core.blend_rect(dst, seam - 1, 0, 2, H, theme.accent, glow)

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SOUND CLOCK
+Comment=LCD 닉시 시계 · 소리(Hz) 감지 · 휘파람 함수키
+Exec=sh -c "cd '@REPO@' && exec python3 -m soundclock"
+Path=@REPO@
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

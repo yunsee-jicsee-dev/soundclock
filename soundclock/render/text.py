@@ -1,0 +1,64 @@
+"""글자를 미리 그려 8비트 알파 마스크로 캐시해 둔다 (Pillow)."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+FACES = {"nixie": "NixieOne-Regular.ttf", "ui": "Galmuri11.ttf", "small": "Galmuri9.ttf",
+         "ui_zh": "fusion-pixel-12px-proportional-zh_hans.ttf",
+         "small_zh": "fusion-pixel-10px-proportional-zh_hans.ttf"}
+PIXEL_FACES = ("ui", "small", "ui_zh", "small_zh")          # 픽셀 글꼴: 안티에일리어싱 없이
+
+
+class FontBank:
+    def __init__(self, fonts_dir: Path):
+        self.dir = Path(fonts_dir)
+        self._fonts: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+        self._masks: dict[tuple, np.ndarray] = {}
+        self._memo: dict = {}
+
+    def font(self, face: str, size: int) -> ImageFont.FreeTypeFont:
+        key = (face, size)
+        if key not in self._fonts:
+            self._fonts[key] = ImageFont.truetype(str(self.dir / FACES[face]), size)
+        return self._fonts[key]
+
+    def mask(self, text: str, face: str, size: int, glow: int = 0) -> np.ndarray:
+        key = (text, face, size, glow)
+        cached = self._masks.get(key)
+        if cached is not None:
+            return cached
+        font = self.font(face, size)
+        ascent, descent = font.getmetrics()
+        pad = glow * 2
+        width = max(1, int(math.ceil(font.getlength(text)))) + 2 * pad
+        img = Image.new("L", (width, ascent + descent + 2 * pad), 0)
+        draw = ImageDraw.Draw(img)
+        if face in PIXEL_FACES:
+            draw.fontmode = "1"
+        draw.text((pad, pad), text, font=font, fill=255)
+        arr = np.asarray(img, dtype=np.uint8)
+        if glow:
+            blur = np.asarray(img.filter(ImageFilter.GaussianBlur(glow)), dtype=np.float32) * 0.6
+            arr = np.maximum(arr, blur.astype(np.uint8))
+        arr = np.ascontiguousarray(arr)
+        self._masks[key] = arr
+        return arr
+
+    def measure(self, text: str, face: str, size: int) -> tuple[int, int]:
+        m = self.mask(text, face, size)
+        return m.shape[1], m.shape[0]
+
+    def ink_span(self, text: str, face: str, size: int) -> tuple[int, int]:
+        """마스크(여백 없는 것) 안에서 글자 잉크가 차지하는 줄 범위 [top, bottom)."""
+        box = self.font(face, size).getbbox(text)
+        return int(box[1]), int(box[3])
+
+    def memo(self, key, make):
+        """페이지가 미리 합성해 두는 마스크(유령 숫자 등)용 캐시."""
+        if key not in self._memo:
+            self._memo[key] = make()
+        return self._memo[key]
