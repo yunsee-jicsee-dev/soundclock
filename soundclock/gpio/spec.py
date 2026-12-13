@@ -104,6 +104,11 @@ class GpioConfig:
     fan: FanConfig = field(default_factory=FanConfig)
     stats: StatsConfig = field(default_factory=StatsConfig)
     scenes: tuple = ()
+    from_config: frozenset = frozenset()   # config.toml에서 온 것: "pin:<이름>", "scene:<이름>", "buttons", "fan"
+
+    def editable(self, tag: str) -> bool:
+        """LCD에서 고칠 수 있는지 (config.toml에서 온 것은 보기만)."""
+        return tag not in self.from_config
 
     def pin(self, name: str) -> PinSpec | None:
         for p in self.pins:
@@ -421,5 +426,10 @@ def parse_gpio(data: dict, lcd, warns: list[str]) -> GpioConfig:
         sc = _parse_scene(str(name), table, pins, warns)
         if sc is not None:
             scenes.append(sc)
+    tags = {f"pin:{n}" for n in pins} | {f"scene:{sc.name}" for sc in scenes}
+    if buttons.pins():                     # 버튼 핀을 하나라도 적었으면 config가 정한다
+        tags.add("buttons")
+    if fan.pin:
+        tags.add("fan")
     return GpioConfig(enabled=enabled, pins=tuple(pins.values()), buttons=buttons,
-                      fan=fan, stats=stats, scenes=tuple(scenes))
+                      fan=fan, stats=stats, scenes=tuple(scenes), from_config=frozenset(tags))

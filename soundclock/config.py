@@ -13,7 +13,7 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-from .appids import DEFAULT_FAVORITES, FAVORITE_IDS
+from .appids import DEFAULT_FAVORITES, FAVORITE_IDS, OLD_DEFAULT_FAVORITES
 from .gpio.spec import GpioConfig, parse_gpio, GPIO_SECTIONS
 
 NOTE_LETTERS = ("C", "D", "E", "F", "G", "A", "B")
@@ -78,6 +78,7 @@ class Config:
     notes: NotesConfig = field(default_factory=NotesConfig)
     ui: UiConfig = field(default_factory=UiConfig)
     gpio: GpioConfig = field(default_factory=GpioConfig)
+    binds: tuple = ()            # [[bind]] 표들 그대로 (검사는 binds.parse_binds가 경고와 함께)
 
 
 DEFAULT_CONFIG_TOML = """\
@@ -131,7 +132,8 @@ auto_page = true     # 소리가 나면 주파수 화면으로 자동 전환
 toggle_keys = ["KEY_SCROLLLOCK", "KEY_PAUSE"]
 lcd_mode_timeout_s = 60.0
 language = "ko"      # "ko" = 한국어, "zh" = 中文(简体) — LCD 설정 화면에서도 바꿀 수 있어요
-favorites = ["home", "freq", "spectrum", "eye", "settings"]   # ←→로 넘기는 즐겨찾기 (숫자키 1~9)
+# favorites = ["home", "freq", "spectrum", "eye", "settings", "alarm", "timer", "pins", "binds"]
+#   ←→로 넘기는 즐겨찾기 9칸 (숫자키 1~9). LCD 설정 → 즐겨찾기 고르기에서 바꾸면 그게 먼저예요.
 idle_home_s = 30.0   # 메뉴를 이만큼(초) 그냥 두면 홈으로
 
 # ── GPIO (아래는 전부 예시 주석이라, 그대로 두면 아무 핀도 건드리지 않아요) ──
@@ -232,7 +234,22 @@ def _favorites(v):
         return (False, v)
     if "home" not in out:
         out.insert(0, "home")
+    if tuple(out) == OLD_DEFAULT_FAVORITES:          # 예전 기본 파일이 적어 둔 5칸 → 지금 기본 9칸
+        return (True, DEFAULT_FAVORITES)
     return (True, tuple(out[:9]))
+
+
+def clean_favorites(lst) -> list:
+    """상태의 즐겨찾기: 아는 화면만, 겹치지 않게, 첫 칸은 시계(home). 비면 []."""
+    out: list[str] = []
+    for x in lst or []:
+        if isinstance(x, str) and x in FAVORITE_IDS and x not in out:
+            out.append(x)
+    if not out:
+        return []
+    if out[0] != "home":
+        out = ["home"] + [x for x in out if x != "home"]
+    return out[:9]
 
 
 def _toggle_keys(v):
@@ -343,11 +360,18 @@ def load_config(path: Path) -> tuple[Config, list[str]]:
         return Config(), [f"설정 파일을 읽을 수 없어서 기본값을 써요: {e}"]
     warns: list[str] = []
     for name in data:
-        if name not in _SCHEMA and name not in GPIO_SECTIONS:
+        if name not in _SCHEMA and name not in GPIO_SECTIONS and name != "bind":
             warns.append(f"모르는 설정 묶음 [{name}]이 있어서 무시해요.")
     parts = {name: _parse_section(name, data[name], warns) for name in _SCHEMA if name in data}
     lcd = parts.get("lcd", LcdConfig())
     parts["gpio"] = parse_gpio(data, lcd, warns)
+    raw_binds = data.get("bind", [])
+    if not isinstance(raw_binds, list):
+        warns.append("[[bind]]는 표 목록이어야 해서 무시해요.")
+        raw_binds = []
+    from .binds import parse_binds
+    parse_binds(raw_binds, "config", warns)        # 시작할 때 경고를 한 번 보이려고
+    parts["binds"] = tuple(raw_binds)
     return Config(**parts), warns
 
 
@@ -373,6 +397,35 @@ class State:
     fan_mode: str = "auto"
     schedules: list = field(default_factory=list)
     pinlog_on: bool = True
+    # LCD에서 만든 것 (2단계): config.toml 없이 화면과 키로만 쓰도록
+    gpio_pins: list = field(default_factory=list)
+    gpio_scenes: list = field(default_factory=list)
+    gpio_buttons: dict = field(default_factory=dict)
+    gpio_fan: dict = field(default_factory=dict)
+    binds: list = field(default_factory=list)
+    # 소리 (2단계 B)
+    volume: float = 0.6
+    clap_on: bool = True
+    clap_db: float = 15.0
+    knock_db: float = 12.0
+    knocks: list = field(default_factory=list)          # 비밀 박자 3칸: {"n": 두드림 수, "ratios": [...]} 또는 None
+    morse_out: str = "speaker"                          # speaker 또는 핀 이름
+    morse_wpm: int = 12
+    morse_type: bool = False
+    # 시계 (2단계 C)
+    alarms: list = field(default_factory=list)          # {"hh","mm","days":[월..일],"on","sunrise"} 5개까지
+    home_face: str = "nixie"
+    chime: bool = False                                  # 정각 알림
+    alarm_sound: str = "speaker"                         # speaker · screen
+    alarm_pin: str = ""                                  # 울리는 동안 깜빡일 핀 (부저·LED)
+    snooze_min: int = 5
+    sunrise_pin: str = ""                                # 해 뜨기 pwm 핀
+    sunrise_min: int = 15
+    timer_s: int = 300
+    pomo: list = field(default_factory=lambda: [25, 5, 15, 4])   # 집중, 쉬기, 긴 쉬기(분), 긴 쉬기 간격
+    world: list = field(default_factory=lambda: ["Asia/Seoul", "Asia/Shanghai", "Europe/London",
+                                                 "America/New_York", "UTC"])
+    favorites: list = field(default_factory=list)       # LCD에서 고른 즐겨찾기 (비어 있으면 config 값)
 
     @classmethod
     def from_config(cls, cfg: Config) -> "State":
@@ -393,6 +446,17 @@ def valid_schedule(d) -> bool:
 
 
 MAX_SCHEDULES = 10
+MAX_ALARMS = 5
+HOME_FACES = ("nixie", "analog", "segment", "binary", "words", "buddy")
+
+
+def valid_alarm(d) -> bool:
+    return (isinstance(d, dict)
+            and _is_int(d.get("hh")) and 0 <= d["hh"] <= 23
+            and _is_int(d.get("mm")) and 0 <= d["mm"] <= 59
+            and isinstance(d.get("days"), list) and len(d["days"]) == 7
+            and all(isinstance(x, bool) for x in d["days"])
+            and isinstance(d.get("on"), bool) and isinstance(d.get("sunrise", False), bool))
 
 _STATE_CHECKS = {
     "theme": lambda v: _is_int(v) and 0 <= v <= 6,
@@ -405,6 +469,33 @@ _STATE_CHECKS = {
     "fan_mode": lambda v: v in ("auto", "on", "off"),
     "schedules": lambda v: isinstance(v, list),
     "pinlog_on": lambda v: isinstance(v, bool),
+    "gpio_pins": lambda v: isinstance(v, list),
+    "gpio_scenes": lambda v: isinstance(v, list),
+    "gpio_buttons": lambda v: isinstance(v, dict),
+    "gpio_fan": lambda v: isinstance(v, dict),
+    "binds": lambda v: isinstance(v, list),
+    "volume": lambda v: _is_num(v) and 0.0 <= v <= 1.0,
+    "clap_on": lambda v: isinstance(v, bool),
+    "clap_db": lambda v: _is_num(v) and 6 <= v <= 30,
+    "knock_db": lambda v: _is_num(v) and 6 <= v <= 30,
+    "knocks": lambda v: isinstance(v, list) and len(v) <= 3,
+    "morse_out": lambda v: isinstance(v, str) and 0 < len(v) <= 22,
+    "morse_wpm": lambda v: _is_int(v) and 5 <= v <= 25,
+    "morse_type": lambda v: isinstance(v, bool),
+    "alarms": lambda v: isinstance(v, list),
+    "home_face": lambda v: v in HOME_FACES,
+    "chime": lambda v: isinstance(v, bool),
+    "alarm_sound": lambda v: v in ("speaker", "screen"),
+    "alarm_pin": lambda v: isinstance(v, str) and len(v) <= 22,
+    "snooze_min": lambda v: _is_int(v) and 1 <= v <= 30,
+    "sunrise_pin": lambda v: isinstance(v, str) and len(v) <= 22,
+    "sunrise_min": lambda v: _is_int(v) and 5 <= v <= 60,
+    "timer_s": lambda v: _is_int(v) and 1 <= v <= 24 * 3600,
+    "pomo": lambda v: (isinstance(v, list) and len(v) == 4 and all(_is_int(x) for x in v)
+                       and 5 <= v[0] <= 90 and 1 <= v[1] <= 30 and 5 <= v[2] <= 60 and 2 <= v[3] <= 8),
+    "favorites": lambda v: isinstance(v, list) and len(v) <= 9 and all(isinstance(x, str) for x in v),
+    "world": lambda v: isinstance(v, list) and 1 <= len(v) <= 5 and all(isinstance(x, str) and 0 < len(x) <= 40
+                                                                       for x in v),
 }
 
 
@@ -420,6 +511,15 @@ def load_state(path: Path, cfg: Config) -> State:
         if f.name in data and _STATE_CHECKS[f.name](data[f.name]):
             setattr(state, f.name, data[f.name])
     state.schedules = [d for d in state.schedules if valid_schedule(d)][:MAX_SCHEDULES]
+    # 자세한 검사는 GPIO·연결을 만들 때(경고와 함께) 한다. 여기서는 모양만 본다.
+    state.gpio_pins = [d for d in state.gpio_pins if isinstance(d, dict)]
+    state.gpio_scenes = [d for d in state.gpio_scenes if isinstance(d, dict)]
+    state.binds = [d for d in state.binds if isinstance(d, dict)]
+    state.alarms = [dict(d, sunrise=bool(d.get("sunrise", False))) for d in state.alarms
+                    if valid_alarm(d)][:MAX_ALARMS]
+    state.favorites = clean_favorites(state.favorites)
+    state.knocks = [k if (isinstance(k, dict) and _is_int(k.get("n")) and isinstance(k.get("ratios"), list)
+                          and all(_is_num(r) for r in k["ratios"])) else None for k in state.knocks]
     return state
 
 

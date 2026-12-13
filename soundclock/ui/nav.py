@@ -107,8 +107,8 @@ class Nav:
             if n >= len(self.favorites):
                 return NavResult(handled=False)
             return NavResult(move=self.goto_fav(n))
-        if base == "zero":
-            return NavResult(to_screen=base) if "zero" in uses else NavResult(handled=False)
+        if base in ("zero", "del"):
+            return NavResult(to_screen=base) if base in uses else NavResult(handled=False)
         if base == "home":
             return NavResult(move=self.home())
         if base == "menu":

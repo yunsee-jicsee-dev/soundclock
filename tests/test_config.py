@@ -111,3 +111,10 @@ def test_language_config_and_state(tmp_path):
     p.write_text('[ui]\nlanguage = "jp"\n', encoding="utf-8")
     cfg, warns = load_config(p)
     assert cfg.ui.language == "ko" and len(warns) == 1
+
+
+def test_missing_fonts_are_reported(tmp_path):
+    from soundclock.render.text import FACES, missing_fonts
+    assert sorted(missing_fonts(tmp_path)) == sorted(set(FACES.values()))
+    from soundclock.__main__ import FONTS_DIR
+    assert missing_fonts(FONTS_DIR) == []

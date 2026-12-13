@@ -1,21 +1,36 @@
 """동작(action) 말과 실행, 장면 실행.
 
-동작 말 (1단계): gpio:<이름>:<값>, scene:<이름>, open:<앱 id>, lcd:home|menu|back|next|prev,
-theme:next|prev|<0~6>, notify:<제목>[|본문]. 나머지(key·timer·media 등)는 다음 단계에서 붙는다.
-터미널 `do`는 run:을 받지 않는다.
+동작 말: gpio:<이름>:<값>, scene:<이름>, open:<앱 id>, lcd:home|menu|back|next|prev,
+theme:next|prev|<0~6>, notify:<제목>[|본문], key:<F13~F24|KEY_이름>, run:<프로그램 …>,
+timer:<분>, stopwatch:…, metronome:…, alarm:stop|snooze, counter:+1|-1|reset, sound:beep|chime|click,
+media:…, volume:…, record:save, morse:<글자>.
+gpio·scene·open·lcd·theme·notify는 여기서 바로 하고, 나머지는 App이 handlers에 붙인 함수가 한다.
+아직 붙지 않은 동작은 "아직 안 돼요"로 끝난다. 터미널 `do`와 LCD 연결은 run:을 받지 않는다.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Callable
 
 from ..appids import APP_IDS
 from .spec import NAME_RE, parse_value
 
-ACTION_KINDS = ("gpio", "scene", "open", "lcd", "theme", "notify")
-LATER_KINDS = ("key", "timer", "stopwatch", "metronome", "alarm", "counter", "sound", "media",
-               "volume", "record", "morse")
+ACTION_KINDS = ("gpio", "scene", "open", "lcd", "theme", "notify", "key", "run", "timer", "stopwatch",
+                "metronome", "alarm", "counter", "sound", "media", "volume", "record", "morse")
 LCD_CMDS = ("home", "menu", "back", "next", "prev")
+F_KEYS = tuple(f"F{n}" for n in range(13, 25))
+_KEY_RE = re.compile(r"^KEY_[A-Z0-9_]{1,20}$")
+_MORSE_RE = re.compile(r"^[A-Z0-9.,?/ ]{1,32}$")
+_CHOICES = {
+    "stopwatch": ("toggle", "start", "stop", "reset"),
+    "metronome": ("toggle", "start", "stop"),
+    "alarm": ("stop", "snooze"),
+    "counter": ("+1", "-1", "reset"),
+    "sound": ("beep", "chime", "click"),
+    "media": ("play-pause", "next", "prev", "stop"),
+    "record": ("save",),
+}
 
 
 @dataclass(frozen=True)
@@ -34,15 +49,14 @@ def parse_action(text, allow_run: bool = False) -> Action:
     kind, arg = text.split(":", 1)
     kind = kind.strip().lower()
     arg = arg.strip()
+    if kind not in ACTION_KINDS:
+        raise ValueError(f"모르는 동작이에요: {kind}:")
     if kind == "run":
         if not allow_run:
             raise ValueError("run: 동작은 여기서 받지 않아요")
-        return Action(kind, arg)
-    if kind in LATER_KINDS:
-        raise ValueError(f"'{kind}:' 동작은 다음 단계에서 돼요")
-    if kind not in ACTION_KINDS:
-        raise ValueError(f"모르는 동작이에요: {kind}:")
-    if kind == "gpio":
+        if not arg:
+            raise ValueError("run: 뒤에 프로그램을 써요")
+    elif kind == "gpio":
         name, _, value = arg.partition(":")
         if not name or not value:
             raise ValueError("gpio 동작은 gpio:<이름>:<값> 모양이에요")
@@ -67,6 +81,24 @@ def parse_action(text, allow_run: bool = False) -> Action:
     elif kind == "notify":
         if not arg:
             raise ValueError("notify: 뒤에 제목을 써요")
+    elif kind == "key":
+        arg = arg.upper()
+        if arg not in F_KEYS and not _KEY_RE.match(arg):
+            raise ValueError("key: 뒤에는 F13~F24나 KEY_이름을 써요")
+    elif kind == "timer":
+        if not (arg.isdigit() and 1 <= int(arg) <= 1440):
+            raise ValueError("timer: 뒤에는 1~1440(분)을 써요")
+    elif kind == "volume":
+        ok = arg == "mute" or (arg[:1] in "+-" and arg[1:].isdigit() and 1 <= int(arg[1:]) <= 100) \
+            or (arg.isdigit() and 0 <= int(arg) <= 100)
+        if not ok:
+            raise ValueError("volume: 뒤에는 +5·-5·mute·0~100을 써요")
+    elif kind == "morse":
+        arg = arg.upper()
+        if not _MORSE_RE.match(arg):
+            raise ValueError("morse: 뒤에는 영문·숫자 32자까지 써요")
+    elif arg not in _CHOICES[kind]:
+        raise ValueError(f"{kind}: 뒤에는 {'·'.join(_CHOICES[kind])} 중 하나를 써요")
     return Action(kind, arg)
 
 
@@ -130,8 +162,12 @@ class SceneRunner:
                 self.gpio.set(pin, f"{pct}%", source, now, quiet=True)
 
 
+Handler = Callable[[str, str, float], "str | None"]     # (arg, 출처, now) → 오류 문장 또는 None
+
+
 class ActionRunner:
-    """동작 하나를 실행한다. ui(cmd)는 LCD 쪽 명령(open:·lcd:·theme:)을 App 대기열로 넘긴다."""
+    """동작 하나를 실행한다. ui(cmd)는 LCD 쪽 명령(open:·lcd:·theme:)을 App 대기열로 넘긴다.
+    handlers[종류]는 App이 붙이는 나머지 동작 (key·timer·sound 등)."""
 
     def __init__(self, gpio=None, scenes: SceneRunner | None = None,
                  ui: Callable[[str], None] | None = None,
@@ -140,13 +176,20 @@ class ActionRunner:
         self.scenes = scenes
         self.ui = ui or (lambda cmd: None)
         self.notify = notify or (lambda title, body: None)
+        self.handlers: dict[str, Handler] = {}
 
-    def run(self, action, source: str, now: float = 0.0) -> str | None:
+    def run(self, action, source: str, now: float = 0.0, allow_run: bool = False) -> str | None:
         if isinstance(action, str):
             try:
-                action = parse_action(action)
+                action = parse_action(action, allow_run=allow_run)
             except ValueError as e:
                 return str(e)
+        h = self.handlers.get(action.kind)
+        if h is not None:
+            try:
+                return h(action.arg, source, now)
+            except Exception as e:                       # 동작 하나가 앱을 멈추지 않게
+                return f"{action}: {e}"[:60]
         k, arg = action.kind, action.arg
         if k == "gpio":
             if self.gpio is None:
@@ -164,4 +207,4 @@ class ActionRunner:
             title, _, body = arg.partition("|")
             self.notify(title, body)
             return None
-        return f"여기서는 할 수 없는 동작이에요: {action}"
+        return f"'{action.kind}:' 동작은 아직 안 돼요"

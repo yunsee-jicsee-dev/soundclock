@@ -92,7 +92,7 @@ class ScreenController:
         self.core, self.fonts, self.state, self.ui = core, fonts, state, ui
         self.svc = svc or Services()
         self.registry = Registry(core, fonts, self.svc)
-        self.navigator = Nav(ui.favorites, state)
+        self.navigator = Nav(state.favorites or ui.favorites, state)
         self.sliding = False
         self.slide_offset = 0
         self._slide_elapsed = 0.0
@@ -103,6 +103,7 @@ class ScreenController:
         self._ctx: View | None = None
         self._slide_started = -math.inf      # nav를 막을지 판단하는 데만 쓰는 monotonic 시각
         self.toasts: list[Toast] = []
+        self.ring = None                       # clocks.Ring: 알람·타이머가 울리는 중이면 화면을 덮는다
         self._toast_elapsed = 0.0
         self.toast_y = TOAST_HIDDEN
         self.settings_sel = 0
@@ -144,6 +145,10 @@ class ScreenController:
         return 0.0 if self._flash_elapsed >= FLASH_S else 1.0 - _ease_out(self._flash_elapsed / FLASH_S)
 
     # ── 입력 ──────────────────────────────────────────────────────────
+    def effective_favorites(self) -> tuple:
+        """LCD에서 고른 즐겨찾기가 있으면 그것, 없으면 config.toml (기본 9칸)."""
+        return tuple(self.state.favorites) or tuple(self.ui.favorites)
+
     @property
     def favorites(self) -> tuple:
         return self.navigator.favorites
@@ -179,6 +184,13 @@ class ScreenController:
     def command(self, cmd: str, now: float) -> CommandResult:
         """키 명령 하나 (left·right·up·down·enter·back·home·menu·zero·pageN, 반복은 ":rep")."""
         self._idle = 0.0
+        if self.ring is not None:                         # 알람·타이머 울림 창이 키를 먼저 받는다
+            base = cmd.split(":")[0]
+            if cmd.endswith(":rep"):
+                return CommandResult()
+            if base == "down" and self.ring.kind == "alarm":
+                return CommandResult(ui="alarm:snooze")
+            return CommandResult(ui="alarm:stop")
         top = self.navigator.top
         uses, repeat = self.registry.uses(top)
         base = cmd.split(":")[0]
@@ -210,9 +222,7 @@ class ScreenController:
             return False
         was_root = self.navigator.at_root
         entry = sid
-        from .. import appids
-        a = appids.app(sid)
-        if a is not None and a.stage > 1:
+        if not self.registry.ready(sid):
             from ..ui.base import ComingSoon
             entry = ComingSoon(self.core, self.fonts, self.svc, sid)
         self._begin_move(self.navigator.push(entry), was_root, now)
@@ -258,9 +268,15 @@ class ScreenController:
         if out.push is not None:
             self._begin_move(self.navigator.push(out.push), was_root, now)
         elif out.pop:
-            mv = self.navigator.pop()
-            if mv:
-                self._begin_move(mv, was_root, now)
+            n = out.pop if type(out.pop) is int else 1          # pop=2: 편집기에서 지운 뒤 상세 화면까지
+            first = last = None
+            for _ in range(n):
+                mv = self.navigator.pop()
+                if mv is None:
+                    break
+                first, last = first or mv, mv
+            if last is not None:
+                self._begin_move(Move(first.from_entry, last.to_entry, -1), was_root, now)
         return CommandResult(setting=out.setting, ui=out.ui)
 
     def _settings_key(self, base: str, now: float) -> SettingsChange | None:
@@ -355,6 +371,10 @@ class ScreenController:
         try:
             scr._lang = self.state.language
             scr.tick(dt, self._ctx_view(now))
+            out = getattr(scr, "pending", None)
+            if out is not None:                     # tick에서 생긴 화면 이동 (예: 멜로디를 다 배움)
+                scr.pending = None
+                self._outcome(out, now)
         except Exception:
             log.exception("화면 %s tick 오류", scr.app_id)
 
@@ -457,7 +477,7 @@ class ScreenController:
                     rolls={k: (old, e / ROLL_S) for k, (old, e) in self.rolls.items()},
                     flash=self.flash, clock_prev=self._digit_prev if fading else None,
                     clock_fade=_ease_out(self._digit_elapsed / DIGIT_FADE_S) if fading else 1.0,
-                    now=self._last_now or 0.0, svc=self.svc)
+                    now=self._last_now or 0.0, svc=self.svc, favorites=self.navigator.favorites)
 
     def _compose(self, dst: np.ndarray, theme, lang, wall, analysis, hold_progress, mic_missing) -> None:
         view = self._view(theme, lang, wall, analysis, hold_progress, mic_missing)
@@ -467,6 +487,9 @@ class ScreenController:
             self._compose_slide(dst, self._page_a, self._page_b, theme)
         else:
             self._render_entry(dst, self.navigator.top, view, self.navigator.at_root)
+        if self.ring is not None:
+            from ..ui.clock_apps import render_ring
+            render_ring(self.core, self.fonts, dst, self.ring, view)
         if self.toasts and self.toast_y > TOAST_HIDDEN:
             render_toast(self.core, self.fonts, dst, self.toasts[0].title, self.toasts[0].body, self.toast_y,
                          theme, lang)

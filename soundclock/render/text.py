@@ -13,6 +13,11 @@ FACES = {"nixie": "NixieOne-Regular.ttf", "ui": "Galmuri11.ttf", "small": "Galmu
 PIXEL_FACES = ("ui", "small", "ui_zh", "small_zh")          # 픽셀 글꼴: 안티에일리어싱 없이
 
 
+def missing_fonts(fonts_dir: Path) -> list[str]:
+    """없는 글꼴 파일 이름들 (없으면 화면을 그리다 "cannot open resource"로 멈춘다)."""
+    return sorted({f for f in FACES.values() if not (Path(fonts_dir) / f).is_file()})
+
+
 class FontBank:
     def __init__(self, fonts_dir: Path):
         self.dir = Path(fonts_dir)

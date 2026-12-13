@@ -16,24 +16,40 @@ from .gpio.backend import FakeBackend
 from .gpio.hub import GpioHub
 from .gpio.pinctrl import parse_pinctrl
 from .gpio.schedule import ScheduleItem
-from .gpio.spec import FanConfig, GpioConfig, PinSpec, SceneSpec
 from .render.screen import ScreenController
 from .sim import contact_sheet, to_image
 from .ui.base import ComingSoon
+from .ui.edit_apps import BindEdit, PinEdit, SceneEdit
 from .ui.gpio_apps import PinDetail, ScheduleEdit
+from .sound.listen import KnockRecording, MelodyLearning, SoundCommands
+from .sound.out import SoundOut
+from .clocks import ClockEngine, Ring
 from .ui.registry import Services
+from .ui.sound_apps import MelodyLearn, MorseSend
 
-DEMO_PINS = (
-    PinSpec("lamp", 17, label="전등", watts=9.0),
-    PinSpec("led", 18, mode="pwm", label="무드등", follow="level"),
-    PinSpec("door", 27, mode="in", label="문"),
-    PinSpec("flow", 22, mode="count", label="유량계", per_unit=450, unit="L"),
-    PinSpec("arm", 12, mode="servo", label="서보"),
-    PinSpec("fan", 13, mode="pwm", label="팬"),
-    PinSpec("relay", 5, label="릴레이", active_high=False, auto_off_min=30),
-)
-DEMO_SCENES = (SceneSpec("movie", "영화", (("lamp", "off"), ("led", "20%")), 0.0),
-               SceneSpec("night", "잘 때", (("lamp", "off"), ("led", "off"), ("relay", "off")), 0.0))
+# LCD에서 만든 것처럼 상태 파일에 넣는다 (config.toml 없이)
+DEMO_PINS = [
+    {"name": "lamp", "kind": "lamp", "pin": 17, "mode": "out", "label": "전등", "watts": 9.0},
+    {"name": "led", "kind": "led", "pin": 18, "mode": "pwm", "label": "무드등", "follow": "level"},
+    {"name": "door", "kind": "door", "pin": 27, "mode": "in", "label": "문"},
+    {"name": "flow", "kind": "flow", "pin": 22, "mode": "count", "label": "유량계", "per_unit": 450.0, "unit": "L"},
+    {"name": "arm", "kind": "servo", "pin": 12, "mode": "servo", "label": "서보"},
+    {"name": "fan", "kind": "fan", "pin": 13, "mode": "pwm", "label": "팬"},
+    {"name": "relay", "kind": "relay", "pin": 5, "mode": "out", "label": "릴레이", "active_high": False,
+     "auto_off_min": 30.0},
+]
+DEMO_SCENES = [{"name": "movie", "kind": "movie", "label": "영화", "fade_s": 0.0, "pins": {"lamp": "off", "led": "20%"}},
+               {"name": "sleep", "kind": "sleep", "label": "잠", "fade_s": 2.0,
+                "pins": {"lamp": "off", "led": "off", "relay": "off"}}]
+DEMO_BINDS = [{"when": "note:C", "do": "gpio:lamp:toggle", "cooldown": 1.0, "enabled": True},
+              {"when": "pin:door:press", "do": "notify:문이 열렸어요|문 누름", "cooldown": 5.0, "enabled": True},
+              {"when": "clap:2", "do": "scene:movie", "cooldown": 1.0, "enabled": True},
+              {"when": "temp:>70", "do": "gpio:fan:on", "cooldown": 1.0, "enabled": True},
+              {"when": "time:23:00", "do": "scene:sleep", "cooldown": 1.0, "enabled": False},
+              {"when": "melody:C E G", "do": "scene:movie", "cooldown": 1.0, "enabled": True},
+              {"when": "melody:G E C", "do": "gpio:lamp:off", "cooldown": 1.0, "enabled": True},
+              {"when": "knock:1", "do": "gpio:relay:toggle", "cooldown": 1.0, "enabled": True},
+              {"when": "morse:SOS", "do": "notify:SOS!", "cooldown": 1.0, "enabled": True}]
 
 
 def _pinctrl_text(levels: dict[int, bool]) -> str:
@@ -55,7 +71,11 @@ class _Clock:
 
 
 def demo_hub(clk: _Clock, state: State, tmp: Path) -> GpioHub:
-    cfg = Config(lcd=LcdConfig(), gpio=GpioConfig(pins=DEMO_PINS, fan=FanConfig(pin="fan"), scenes=DEMO_SCENES))
+    state.gpio_pins = [dict(d) for d in DEMO_PINS]
+    state.gpio_scenes = [dict(d) for d in DEMO_SCENES]
+    state.gpio_fan = {"pin": "fan", "on_c": 60.0, "off_c": 50.0}
+    state.binds = [dict(d) for d in DEMO_BINDS]
+    cfg = Config(lcd=LcdConfig())
     be = FakeBackend()
     levels = {}
     hub = GpioHub(cfg, state, backend=be, stats_path=tmp / "pinstats.json", log_dir=tmp / "pinlog",
@@ -109,11 +129,19 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     clk = _Clock(1000.0, wall0)
     state = State(theme=theme, language=lang, schedules=[
         ScheduleItem(7, 30, [True] * 5 + [False] * 2, "lamp", "on", True).to_dict(),
-        ScheduleItem(23, 0, [True] * 7, "scene:night", "scene", True).to_dict(),
+        ScheduleItem(23, 0, [True] * 7, "scene:sleep", "scene", True).to_dict(),
         ScheduleItem(18, 0, [False] * 5 + [True] * 2, "led", "50%", False).to_dict()])
     hub = demo_hub(clk, state, out / ".tmp")
     hub.backend_drive = lambda pin: hub.gpio.backend.drive(pin, True)
-    svc = Services(hub=hub)
+    state.knocks = [{"n": 5, "ratios": [0.2, 0.2, 0.2, 0.4]}, {"n": 4, "ratios": [0.4, 0.1, 0.5]}, None]
+    listen = SoundCommands(state, fire=hub.binds.fire)
+    speaker = SoundOut(spawn=lambda: None, clock=lambda: clk.mono)
+    state.alarms = [{"hh": 7, "mm": 30, "days": [True] * 5 + [False] * 2, "on": True, "sunrise": True},
+                    {"hh": 9, "mm": 0, "days": [False] * 5 + [True] * 2, "on": True, "sunrise": False},
+                    {"hh": 14, "mm": 20, "days": [False] * 7, "on": False, "sunrise": False}]
+    state.sunrise_pin = "led"
+    clocks = ClockEngine(state)
+    svc = Services(hub=hub, speaker=speaker, listen=listen, cfg=Config(), clocks=clocks)
     ui = UiConfig()
     s = ScreenController(core, fonts, state, ui, svc=svc)
     paths: list[Path] = []
@@ -147,14 +175,24 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
         s.navigator.stack[:] = ["menu", f"cat:{cat}"]
         shot(f"cat_{cat}")
     for app_id in ("pins", "dashboard", "pinmap", "fan", "pulse", "scenes", "schedules", "timeline", "week",
-                   "ranking", "pinlog", "freq", "spectrum", "eye", "settings"):
+                   "ranking", "pinlog", "binds", "gpioset", "freq", "spectrum", "eye", "settings"):
         s.navigator.stack[:] = ["menu", app_id]
         shot(f"app_{app_id}")
     det = PinDetail(core, fonts, svc, "lamp")
     s.navigator.stack[:] = ["menu", "pins", det]
-    for page in range(5):
+    for page in range(PinDetail.PAGES):
         det.page = page
         shot(f"pindetail_{page + 1}")
+    view = s._ctx_view(clk.mono)
+    for name, scr in (("pinedit", PinEdit(core, fonts, svc, "relay", lang)),
+                      ("pinedit_new", PinEdit(core, fonts, svc, None, lang)),
+                      ("sceneedit", SceneEdit(core, fonts, svc, "movie", lang)),
+                      ("bindedit", BindEdit(core, fonts, svc, 1))):
+        if name == "pinedit":
+            scr.list.sel = 3
+        s.navigator.stack[:] = ["menu", "pins", scr]
+        shot(name)
+    del view
     led = PinDetail(core, fonts, svc, "led")
     s.navigator.stack[:] = ["menu", "pins", led]
     shot("pindetail_led")
@@ -165,6 +203,81 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     ed.field = 9
     s.navigator.stack[:] = ["menu", "schedules", ed]
     shot("schedit")
+    # ── 소리 명령 ──
+    import math
+    def fake_sound(at: float) -> None:
+        for d in (listen.levels, listen.clap_marks, listen.recent):
+            d.clear()
+        for k in range(150):
+            ts = at - 3.0 + k * 0.02
+            claps = [at - 1.6, at - 1.25]
+            db = -52 + 4 * math.sin(k * 0.7) + sum(40 * math.exp(-max(0.0, ts - c) * 18) for c in claps if ts >= c)
+            listen.levels.append((ts, db))
+        listen.clap_marks.extend([at - 1.6, at - 1.25])
+        listen.last_clap = (2, at - 1.0)
+        listen.recent.extend([("C", at - 1.1), ("E", at - 0.7), ("G", at - 0.3)])
+        listen.last_knock = (1, at - 4.0)
+        listen.morse.text = "HELLO SOS CQ"
+        listen.morse.symbols = ".-."
+    for app_id in ("notes", "melody", "clap", "knock", "morse", "soundset"):
+        fake_sound(clk.mono + 1.2)
+        s.navigator.stack[:] = ["menu", app_id]
+        shot(f"app_{app_id}")
+    learn = MelodyLearn(core, fonts, svc)
+    learn.started = True
+    s.navigator.stack[:] = ["menu", "melody", learn]
+    listen.learning = MelodyLearning(stage=2, first=("C", "E", "G"), notes=["C", "E"])
+    shot("melodylearn")
+    listen.cancel_learning()
+    listen.recording = KnockRecording(2, stage=1, line=[0.0, 0.3, 0.45, 0.9])
+    s.navigator.stack[:] = ["menu", "knock"]
+    s.registry.get("knock").sel = 2
+    shot("knock_record")
+    listen.cancel_knock()
+    send = MorseSend(core, fonts, svc)
+    send.on_show(s._ctx_view(clk.mono))
+    s.navigator.stack[:] = ["menu", "morse", send]
+    shot("morsesend")
+    # ── 시계 ──
+    from .config import HOME_FACES
+    from .ui.clock_apps import AlarmEdit
+    wall_keep = clk.wall
+    clk.wall = datetime(2026, 12, 14, 15, 5, 7).timestamp()      # 월요일 오후 3:05
+    for face in HOME_FACES:
+        state.home_face = face
+        s.navigator.stack[:] = []
+        shot(f"face_{face}")
+    state.home_face = "nixie"
+    m = clk.mono
+    clocks.timer_start(m, 300)
+    clocks.timer.end = m + 187.4
+    clocks.sw_toggle(m - 83.27)
+    clocks.sw.laps = [(1, 25.1, 25.1), (2, 27.84, 52.94), (3, 24.6, 77.54)]
+    clocks.pomo.done = 2
+    clocks.pomo_toggle(m)
+    clocks.pomo.end = m + 25 * 60 * 0.38
+    for app_id in ("faces", "alarm", "timer", "stopwatch", "pomodoro", "worldclock", "calendar", "clockset"):
+        s.navigator.stack[:] = ["menu", app_id]
+        if app_id == "faces":
+            s.registry.get("faces").sel = 5
+        shot(f"app_{app_id}")
+    ae = AlarmEdit(core, fonts, svc, 0, s._ctx_view(clk.mono))
+    ae.on_show(s._ctx_view(clk.mono))
+    ae.values["rep"] = "custom"
+    s.navigator.stack[:] = ["menu", "alarm", ae]
+    shot("alarmedit")
+    s.navigator.stack[:] = []
+    clocks.sunrise = 0.55
+    clk.wall = datetime(2026, 12, 14, 7, 22, 0).timestamp()
+    shot("home_sunrise")
+    clocks.sunrise = None
+    s.ring = Ring("alarm", "알람 · 07:30", "", "07:30", clk.mono, 0, sub="월요일" if lang != "zh" else "星期一")
+    shot("ring_alarm")
+    s.ring = Ring("timer", "타이머 끝" if lang != "zh" else "计时结束", "5분이 지났어요" if lang != "zh" else "已过 5 分钟",
+                  "05:00", clk.mono)
+    shot("ring_timer")
+    s.ring = None
+    clk.wall = wall_keep
     s.navigator.stack[:] = ["menu", "cat:sound", ComingSoon(core, fonts, svc, "tuner")]
     shot("coming_soon")
     s.navigator.stack[:] = []

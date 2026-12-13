@@ -14,14 +14,24 @@ CLASSIC_USES = {"settings": frozenset({"up", "down", "enter"})}
 class Services:
     """화면이 쓰는 바깥 것들. 2단계부터 알람·타이머 등이 더해진다."""
     hub: object = None           # gpio.hub.GpioHub (없으면 None)
+    speaker: object = None       # sound.out.SoundOut
+    listen: object = None        # sound.listen.SoundCommands
+    cfg: object = None           # config.Config (음 명령표 등)
+    clocks: object = None        # clocks.ClockEngine (알람·타이머·스톱워치·뽀모도로)
 
 
 class Registry:
     def __init__(self, core, fonts, svc: Services | None = None):
+        from .clock_apps import FACTORIES as CLOCK
+        from .edit_apps import FACTORIES as EDIT
         from .gpio_apps import FACTORIES
+        from .sound_apps import FACTORIES as SOUND
         self.core, self.fonts = core, fonts
         self.svc = svc or Services()
         self.factories = dict(FACTORIES)
+        self.factories.update(EDIT)
+        self.factories.update(SOUND)
+        self.factories.update(CLOCK)
         self._cache: dict[str, Screen] = {}
 
     def is_classic(self, entry) -> bool:
@@ -39,9 +49,9 @@ class Registry:
 
     def _make(self, sid: str) -> Screen:
         if sid == "menu":
-            return MenuScreen(self.core, self.fonts, self.svc, "menu", main_menu_items())
+            return MenuScreen(self.core, self.fonts, self.svc, "menu", main_menu_items(), ready=self.ready)
         if sid.startswith("cat:"):
-            return MenuScreen(self.core, self.fonts, self.svc, sid, category_items(sid[4:]))
+            return MenuScreen(self.core, self.fonts, self.svc, sid, category_items(sid[4:]), ready=self.ready)
         f = self.factories.get(sid)
         if f is not None:
             return f(self.core, self.fonts, self.svc)
@@ -57,6 +67,10 @@ class Registry:
         if self.is_classic(entry):
             return "app"
         return self.get(entry).kind
+
+    def ready(self, sid: str) -> bool:
+        """만든 화면인지 (아니면 "준비 중")."""
+        return sid in CLASSIC or sid == "menu" or sid.startswith("cat:") or sid in self.factories
 
     def known(self, sid: str) -> bool:
         return sid in CLASSIC or sid in ("menu",) or sid.startswith("cat:") or appids.app(sid) is not None

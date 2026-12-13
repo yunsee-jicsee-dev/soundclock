@@ -1,4 +1,4 @@
-"""앱 목록 (순수 데이터): 메뉴 10묶음, 앱 69개의 id·묶음·아이콘·이름(한국어/중국어)·만드는 단계.
+"""앱 목록 (순수 데이터): 메뉴 10묶음, 앱 71개의 id·묶음·아이콘·이름(한국어/중국어)·만드는 단계.
 
 화면 코드(apps/registry.py)와 설정 검사(config.py)가 같이 쓴다. 여기에는 무거운 import가 없다.
 """
@@ -57,7 +57,7 @@ APPS: tuple[AppId, ...] = (
     AppId("knock", "commands", "knock", "비밀 박자", "暗号节奏", 2),
     AppId("morse", "commands", "morse", "모스 부호", "摩尔斯电码", 2),
     AppId("binds", "commands", "link", "연결 목록", "绑定列表", 2),
-    # GPIO 12
+    # GPIO 13
     AppId("pins", "gpio", "pin", "핀 목록", "引脚列表", 1),
     AppId("pinmap", "gpio", "header", "핀맵", "引脚图", 1),
     AppId("scenes", "gpio", "scene", "장면", "场景", 1),
@@ -70,6 +70,7 @@ APPS: tuple[AppId, ...] = (
     AppId("fan", "gpio", "fan", "팬", "风扇", 1),
     AppId("i2c", "gpio", "chip", "I2C 스캐너", "I2C 扫描", 5),
     AppId("onewire", "gpio", "thermo", "1-Wire 온도", "1-Wire 温度", 5),
+    AppId("gpioset", "gpio", "gear", "GPIO 설정", "GPIO 设置", 2),
     # 핀 통계 5
     AppId("dashboard", "stats", "grid", "핀 대시보드", "引脚仪表板", 1),
     AppId("timeline", "stats", "logic", "핀 타임라인", "引脚时间线", 1),
@@ -103,8 +104,11 @@ APPS: tuple[AppId, ...] = (
     # 기록 2
     AppId("recent", "log", "list", "최근 일", "最近事件", 5),
     AppId("today", "log", "rank", "오늘 통계", "今日统计", 5),
-    # 설정 2
+    # 설정 3
     AppId("settings", "settings", "gear", "설정 목록", "设置列表", 1),
+    AppId("soundset", "settings", "noise", "소리 설정", "声音设置", 2),
+    AppId("clockset", "settings", "clock", "시계 설정", "时钟设置", 2),
+    AppId("favset", "settings", "star", "즐겨찾기 고르기", "选择收藏", 2),
     AppId("about", "settings", "info", "정보", "关于", 5),
 )
 
@@ -114,12 +118,17 @@ SPECIAL_TITLES = {
     "menu": ("메뉴", "菜单"),
     "pindetail": ("핀 상세", "引脚详情"),
     "schedit": ("예약 고치기", "编辑定时"),
+    "pinedit": ("핀 고치기", "编辑引脚"),
+    "sceneedit": ("장면 고치기", "编辑场景"),
+    "bindedit": ("연결 고치기", "编辑绑定"),
+    "melodylearn": ("멜로디 배우기", "学习旋律"),
 }
 
 APP_IDS = tuple(a.app_id for a in APPS)
 _BY_ID = {a.app_id: a for a in APPS}
 FAVORITE_IDS = ("home",) + APP_IDS          # 즐겨찾기에 넣을 수 있는 화면
-DEFAULT_FAVORITES = ("home", "freq", "spectrum", "eye", "settings")
+DEFAULT_FAVORITES = ("home", "freq", "spectrum", "eye", "settings", "alarm", "timer", "pins", "binds")
+OLD_DEFAULT_FAVORITES = ("home", "freq", "spectrum", "eye", "settings")   # 2단계 A·B가 config.toml에 적은 값
 
 
 def app(app_id: str) -> AppId | None:

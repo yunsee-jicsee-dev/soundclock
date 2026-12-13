@@ -17,13 +17,26 @@ def test_parse_action_kinds_and_refusals():
     assert parse_action("open:tuner").kind == "open" and parse_action("lcd:menu").arg == "menu"
     assert parse_action("theme:next").arg == "next" and parse_action("theme:6").arg == "6"
     assert parse_action("notify:안녕|본문").arg == "안녕|본문"
-    for bad, word in [("run:rm -rf /", "받지 않아요"), ("timer:5", "다음 단계"), ("gpio:lamp", "모양"),
+    for bad, word in [("run:rm -rf /", "받지 않아요"), ("timer:0", "1~1440"), ("key:F3", "key:"), ("sound:boom", "sound:"),
+                      ("volume:+200", "volume:"), ("morse:한글", "morse:"), ("gpio:lamp", "모양"),
                       ("gpio:lamp:blue", "모르는 값"), ("open:nope", "모르는 앱"), ("lcd:up", "lcd:"),
                       ("theme:9", "theme:"), ("zap:1", "모르는 동작"), ("nocolon", "모양"),
                       ("gpio:lamp:blink", "다음 단계")]:
         with pytest.raises(ValueError, match=word):
             parse_action(bad)
     assert parse_action("run:ls", allow_run=True).kind == "run"
+    assert parse_action("key:f14").arg == "F14" and parse_action("timer:5").arg == "5"
+    assert parse_action("morse:sos").arg == "SOS" and parse_action("volume:-5").arg == "-5"
+
+
+def test_runner_handlers_and_not_yet():
+    r = ActionRunner()
+    assert "아직 안 돼요" in r.run("timer:5", "lcd")
+    got = []
+    r.handlers["timer"] = lambda arg, src, now: got.append((arg, src)) or None
+    assert r.run("timer:5", "note") is None and got == [("5", "note")]
+    r.handlers["sound"] = lambda arg, src, now: 1 / 0
+    assert "sound:beep" in r.run("sound:beep", "lcd")
 
 
 def _gpio(*specs):

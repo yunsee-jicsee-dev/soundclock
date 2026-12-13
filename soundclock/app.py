@@ -16,30 +16,49 @@ import numpy as np
 
 from .actions import run_detached
 from .analysis import Analyzer
+from .clocks import ClockEngine
 from .config import State, save_state
 from .desktop.copy import for_lang
 from .i18n import strings
 from .notecmd import NoteCommandTracker, Trigger
 from .render.pages import H, SETTINGS_ITEMS, W, setting_value_text
 from .render.screen import ScreenController, SettingsChange
+from .sound import morse, tones
+from .sound.morse import morse_audio
+from .sound.listen import SoundCommands
+from .sound.out import SoundOut
 from .ui.registry import Services
 
 log = logging.getLogger(__name__)
 
 ANALYSIS_WAIT_S = 0.03
 SETTING_KEYS = ("theme", "source", "notes_enabled", "auto_page", "backlight", "language",
-                "fan_mode", "pinlog_on", "schedules")
+                "fan_mode", "pinlog_on", "schedules", "gpio_pins", "gpio_scenes", "gpio_buttons", "gpio_fan",
+                "binds", "volume", "clap_on", "clap_db", "knock_db", "knocks", "morse_out", "morse_wpm",
+                "morse_type", "alarms", "home_face", "chime", "alarm_sound", "alarm_pin", "snooze_min",
+                "sunrise_pin", "sunrise_min", "timer_s", "pomo", "world", "favorites")
+GPIO_DEF_KEYS = ("gpio_pins", "gpio_scenes", "gpio_buttons", "gpio_fan")
 LCD_ACTIONS = {"home": "home", "menu": "menu", "back": "back", "next": "right", "prev": "left"}
 
 
 class App:
     def __init__(self, cfg, state: State, state_path, *, display, audio, keyboard, vk, notifier, core, fonts,
-                 clock=time.monotonic, wall=datetime.now, hub=None):
+                 clock=time.monotonic, wall=datetime.now, hub=None, speaker=None):
         self.cfg, self.state, self.state_path = cfg, state, state_path
         self.display, self.audio, self.keyboard, self.vk, self.notifier = display, audio, keyboard, vk, notifier
         self.core, self.fonts, self.clock, self.wall = core, fonts, clock, wall
         self.hub = hub
-        self.svc = Services(hub=hub)
+        self.speaker = speaker if speaker is not None else SoundOut(volume=state.volume, clock=clock)
+        self.listen = SoundCommands(state, fire=(hub.binds.fire if hub is not None else None),
+                                    melodies=self._melodies, morse_wanted=self._morse_wanted,
+                                    on_save=self._listen_save, on_letter=self._morse_letter, a4=cfg.audio.a4_hz)
+        self._buf_seen = 0
+        self.clocks = ClockEngine(state, save=lambda k, v: self._apply_change(SettingsChange(k, v), self.clock()),
+                                  notify=self._clock_notify, play=lambda kind: self.speaker.play(tones.make(kind)),
+                                  fire=(hub.binds.fire if hub is not None else None),
+                                  set_pin=self._clock_pin, pin_value=self._clock_pin_value,
+                                  on_ring=self._on_ring)
+        self.svc = Services(hub=hub, speaker=self.speaker, listen=self.listen, cfg=cfg, clocks=self.clocks)
         self.screen = ScreenController(core, fonts, state, cfg.ui, intro=True, svc=self.svc)
         self.analyzer = Analyzer(cfg.audio)
         self.tracker = NoteCommandTracker(cfg.notes)
@@ -53,6 +72,107 @@ class App:
         self._stop_evt = threading.Event()
         self._threads: list[threading.Thread] = []
         self._show_error_logged = False
+        if hub is not None:
+            hub.actions.handlers.update(key=self._act_key, sound=self._act_sound, morse=self._act_morse,
+                                        timer=self._act_clock("timer"), stopwatch=self._act_clock("stopwatch"),
+                                        alarm=self._act_clock("alarm"))
+            hub.binds.sound_blocked = self.sound_blocked
+
+    def sound_blocked(self, now: float | None = None) -> bool:
+        """소리 명령을 멈출 때: 입력이 Pi 소리이거나, 우리가 소리를 내는 중(과 그 뒤 0.3초), 알람이 울리는 중."""
+        return self.state.source != "mic" or self.speaker.busy(now) or self.clocks.ring is not None
+
+    # ── 시계 ──
+    def _clock_notify(self, title: str, body: str, card: bool) -> None:
+        self.screen.toast(title, body, self.clock())
+        if card:
+            self.notifier.show(title, body)
+
+    def _clock_pin(self, name: str, value: str) -> str | None:
+        if self.hub is None:
+            return "GPIO가 꺼져 있어요"
+        return self.hub.gpio.set(name, value, "alarm", self.clock())
+
+    def _clock_pin_value(self, name: str) -> str | None:
+        if self.hub is None or self.hub.gpio.spec(name) is None:
+            return None
+        return self.hub.gpio.value(name)
+
+    def _on_ring(self, ring) -> None:
+        self.screen.ring = ring
+
+    def _act_clock(self, kind: str):
+        """연결 동작 timer:·stopwatch:·alarm: (서비스 스레드에서) → 화면 스레드로."""
+        def run(arg: str, source: str, now: float) -> str | None:
+            self._on_screen(lambda t: self.clock_cmd(kind, arg, t))
+            return None
+        return run
+
+    def clock_cmd(self, kind: str, arg: str, now: float) -> str | None:
+        c = self.clocks
+        if kind == "alarm":
+            if arg == "snooze":
+                c.snooze(now)
+            else:
+                c.stop_ring(now)
+        elif kind == "timer":
+            if arg.isdigit():
+                c.timer_start(now, int(arg) * 60)
+            elif arg == "toggle":
+                c.timer_toggle(now)
+            elif arg == "reset":
+                c.timer_reset()
+        elif kind == "stopwatch":
+            c.sw_action(arg, now)
+        elif kind == "pomodoro":
+            {"toggle": lambda: c.pomo_toggle(now), "next": lambda: c.pomo_next(now),
+             "reset": c.pomo_reset}.get(arg, lambda: None)()
+        return None
+
+    # ── 소리 명령 도우미 ──
+    def _melodies(self) -> list:
+        if self.hub is None:
+            return []
+        return [tuple(b.when.arg.split()) for b in self.hub.binds.binds if b.when.kind == "melody" and b.enabled]
+
+    def _morse_wanted(self) -> bool:
+        return self.hub is not None and any(b.when.kind == "morse" and b.enabled for b in self.hub.binds.binds)
+
+    def _listen_save(self, key: str, value) -> None:
+        """듣기(분석 스레드)에서 저장할 것 (비밀 박자): 화면 스레드에서 적용한다."""
+        self._on_screen(lambda now: self._apply_change(SettingsChange(key, value), now))
+
+    def _morse_letter(self, ch: str) -> None:
+        if self.state.morse_type and self.vk is not None and ch.isalnum():
+            try:
+                self.vk.tap(f"KEY_{ch}")
+            except OSError:
+                pass
+
+    def _act_sound(self, arg: str, source: str, now: float) -> str | None:
+        self.speaker.play(tones.make(arg))
+        return self.speaker.error or None
+
+    def _act_morse(self, arg: str, source: str, now: float) -> str | None:
+        return self.send_morse(arg, now)
+
+    def send_morse(self, text: str, now: float | None = None) -> str | None:
+        steps = morse.timings(text, self.state.morse_wpm)
+        if not steps:
+            return "보낼 글자가 없어요"
+        out = self.state.morse_out
+        if out == "speaker":
+            self.speaker.play(morse_audio(steps))
+            return self.speaker.error or None
+        if self.hub is None:
+            return "GPIO가 꺼져 있어요"
+        return self.hub.sequence(out, steps, "morse", now)
+
+    def _act_key(self, arg: str, source: str, now: float) -> str | None:
+        if self.vk is None:
+            return "가상 키보드가 없어요"
+        self.vk.tap(arg)
+        return None
 
     # ── 상태 ──────────────────────────────────────────────────────────
     @property
@@ -90,6 +210,8 @@ class App:
             self.notifier.show(*c.note_trigger(sol, t.key, t.note_name, t.hz, None))
         title, body = c.lcd_trigger(t.note_name, t.key)
         self._on_screen(lambda now: self.screen.toast(title, body, now))
+        if self.hub is not None:
+            self.hub.binds.fire(f"note:{t.letter}")
 
     # ── LCD 조작 ──────────────────────────────────────────────────────
     def on_key_command(self, cmd: str) -> None:
@@ -98,6 +220,9 @@ class App:
 
     def handle_lcd_command(self, cmd: str, now: float) -> None:
         """키보드(조작 모드), GPIO 버튼("button:<키>"), 동작(open:·lcd:·theme:)에서 온 명령."""
+        if cmd == "toggle" and self.clocks.ring is not None:     # 울리는 동안 Scroll Lock·Pause = 끄기
+            self._on_screen(lambda t: self.clocks.stop_ring(t))
+            return
         if cmd in ("toggle", "exit"):
             on = (not self.lcd_mode) if cmd == "toggle" else False
             if on == self.lcd_mode:
@@ -108,7 +233,7 @@ class App:
         elif cmd.startswith("button:"):                 # GPIO 버튼은 조작 모드가 아니어도 된다
             key = cmd[7:]
             self._on_screen(lambda t: self._screen_cmd(key, t))
-        elif cmd.startswith(("open:", "lcd:", "theme:")):
+        elif cmd.startswith(("open:", "lcd:", "theme:", "alarm:", "timer:", "stopwatch:", "pomodoro:")):
             self._on_screen(lambda t: self._ui_cmd(cmd, t))
         else:
             self._on_screen(lambda t: self._screen_cmd(cmd, t))
@@ -141,12 +266,24 @@ class App:
             else:
                 ch = self.screen.set_theme(int(arg), now)
             self._apply_change(ch, now)
+        elif kind == "morse":
+            err = self.send_morse(arg, now)
+            if err:
+                self.screen.toast("모스" if self.state.language != "zh" else "摩尔斯", err, now)
+        elif kind == "sound":
+            self._act_sound(arg, "lcd", now)
+        elif kind in ("alarm", "timer", "stopwatch", "pomodoro"):
+            self.clock_cmd(kind, arg, now)
 
     def _apply_if(self, ch: SettingsChange | None) -> None:
         if ch is not None:
             self.apply_setting(ch)
 
-    def _apply_change(self, ch: SettingsChange, now: float) -> None:
+    def _apply_change(self, ch, now: float) -> None:
+        if isinstance(ch, (list, tuple)):              # 편집기 하나가 설정 여러 개를 저장할 때
+            for c in ch:
+                self._apply_change(c, now)
+            return
         self.apply_setting(ch)
         if ch.key in SETTINGS_ITEMS:
             label = strings(self.state.language)["settings"][SETTINGS_ITEMS.index(ch.key)]
@@ -181,6 +318,18 @@ class App:
             self.hub.fan.set_mode(ch.value, self.clock())
         elif ch.key == "pinlog_on" and self.hub is not None:
             self.hub.set_pinlog(bool(ch.value))
+        elif ch.key == "favorites":
+            self.screen.navigator.replace_favorites(self.screen.effective_favorites())
+        elif ch.key in GPIO_DEF_KEYS and self.hub is not None:
+            for w in self.hub.rebuild():
+                log.warning("%s", w)
+        elif ch.key == "binds" and self.hub is not None:
+            for w in self.hub.reload_binds():
+                log.warning("%s", w)
+        elif ch.key == "volume":
+            self.speaker.volume = float(ch.value)
+        elif ch.key in ("clap_db", "knock_db"):
+            self.listen.set_sensitivity(**{ch.key: float(ch.value)})
 
     def on_mic_status(self, status: str) -> None:
         if status == "missing" and self._mic_status != "missing":
@@ -190,12 +339,28 @@ class App:
     # ── 한 단계씩 (스레드 루프와 시뮬레이션이 같이 씀) ─────────────────────
     def analysis_step(self, now: float, dt: float) -> Trigger | None:
         frame = self.analyzer.process(self.audio.buf, now, dt, self.audio.last_audio_at)
-        trig = self.tracker.update(frame, now, self.notes_enabled)
+        blocked = self.sound_blocked(now)
+        buf = self.audio.buf
+        total = buf.total_written
+        fresh = min(total - self._buf_seen, 8192)
+        self._buf_seen = total
+        try:
+            self.listen.step(frame, buf.latest(fresh) if fresh > 0 else None, now, blocked)
+        except Exception:
+            log.exception("소리 명령 오류")
+        notes_on = self.notes_enabled and not blocked and not self.listen.focused("morse", now)
+        trig = self.tracker.update(frame, now, notes_on)
         self.hold_progress = self.tracker.hold_progress
         self.latest = frame
+        if self.clocks.ring is not None and frame is not None:
+            voiced = bool(frame.voiced) and not frame.stale and self.state.source == "mic"
+            if self.clocks.whistle(voiced, dt, now, quiet=not self.speaker.busy(now)):
+                self._on_screen(lambda t: self.clocks.stop_ring(t, "whistle"))
         if self.hub is not None and frame is not None:
             try:
                 self.hub.gpio.follow_update(frame.overall, frame.voiced, now)
+                if not frame.stale and not blocked:
+                    self.hub.binds.update_loud(frame.level_db, now)
             except Exception:
                 log.exception("follow 오류")
         if trig is not None:
@@ -216,7 +381,12 @@ class App:
                 fn(now)
             except Exception:
                 log.exception("화면 작업 오류")
-        return self.screen.frame(now, self.wall(), self.latest, self.hold_progress, self.audio.status == "missing")
+        wall = self.wall()
+        try:
+            self.clocks.tick(now, wall)
+        except Exception:
+            log.exception("시계 오류")
+        return self.screen.frame(now, wall, self.latest, self.hold_progress, self.audio.status == "missing")
 
     # ── 스레드 ────────────────────────────────────────────────────────
     def start(self) -> None:
@@ -229,8 +399,10 @@ class App:
             self._threads.append(t)
         if self.keyboard is not None:
             self.keyboard.start()
+        self.speaker.start()
         if self.hub is not None:
             self.hub.start()
+            self.hub.binds.fire("start")
 
     def _analysis_loop(self) -> None:
         buf = self.audio.buf
@@ -286,6 +458,10 @@ class App:
             log.exception("소리 입력 정리 오류")
         for t in self._threads:
             t.join(timeout=2.0)
+        try:
+            self.speaker.close()
+        except Exception:
+            log.exception("스피커 정리 오류")
         if self.hub is not None:
             try:
                 self.hub.close()                        # 출력 끄고 통계·기록 저장

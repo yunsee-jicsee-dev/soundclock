@@ -11,6 +11,7 @@ from ..gpio.stats import date_key
 from ..render.pages import W, _faces, _text
 from . import fmt
 from .base import ListView, Outcome, Row, Screen, tr
+from .form import delete_via
 
 KO_ZH = lambda lang, ko, zh: zh if lang == "zh" else ko   # noqa: E731
 
@@ -41,8 +42,8 @@ class GpioScreen(Screen):
         if not self.hub.gpio.names:
             _text(self.core, self.fonts, fb, KO_ZH(v.lang, "등록한 핀이 없어요", "没有登记的引脚"), W // 2, 40,
                   ui, t.accent, "center")
-            _text(self.core, self.fonts, fb, "config.toml", W // 2, 62, small, t.fg, "center")
-            _text(self.core, self.fonts, fb, "[gpio.pins.<이름>]", W // 2, 76, small, t.fg, "center")
+            _text(self.core, self.fonts, fb, KO_ZH(v.lang, "GPIO → 핀 목록 → + 새 핀", "GPIO → 引脚列表 → + 新引脚"),
+                  W // 2, 64, small, t.fg, "center")
             return True
         return False
 
@@ -67,7 +68,7 @@ def _pin_rows(hub, lang) -> list[Row]:
 
 class PinsApp(GpioScreen):
     app_id = "pins"
-    uses = frozenset({"up", "down", "enter", "right"})
+    uses = frozenset({"up", "down", "enter", "right", "del"})
     repeat = True
 
     def __init__(self, core, fonts, svc):
@@ -75,20 +76,29 @@ class PinsApp(GpioScreen):
         self.list = ListView()
 
     def corner(self, v):
-        return f"{self.list.sel + 1}/{len(self.hub.gpio.names)}" if self.hub and self.hub.gpio.names else ""
+        return f"{self.list.sel + 1}/{len(self.hub.gpio.names) + 1}" if self.hub else ""
 
     def hints(self, lang):
         return [("left", tr(lang, "back")), ("OK", tr(lang, "toggle")), ("right", KO_ZH(lang, "자세히", "详情"))]
 
     def key(self, cmd, v):
-        if self.hub is None or not self.hub.gpio.names:
+        if self.hub is None:
             return None
         names = self.hub.gpio.names
         base = cmd.split(":")[0]
         if base in ("up", "down"):
-            self.list.move(-1 if base == "up" else 1, len(names))
+            self.list.move(-1 if base == "up" else 1, len(names) + 1)
+            return None
+        self.list.clamp(len(names) + 1)
+        if self.list.sel >= len(names):                  # "+ 새 핀"
+            if base in ("enter", "right"):
+                from .edit_apps import PinEdit
+                return Outcome(push=PinEdit(self.core, self.fonts, self.svc, None, v.lang))
             return None
         name = names[self.list.sel]
+        if base == "del":
+            from .edit_apps import PinEdit
+            return delete_via(PinEdit(self.core, self.fonts, self.svc, name, v.lang), v)
         spec = self.hub.gpio.spec(name)
         if base == "right" or not spec.is_output:
             return Outcome(push=PinDetail(self.core, self.fonts, self.svc, name))
@@ -103,19 +113,21 @@ class PinsApp(GpioScreen):
         self.list.tick(dt)
 
     def render(self, fb, v):
-        if self.no_gpio(fb, v):
+        if self.hub is None:
+            self.no_gpio(fb, v)
             return
-        self.list.draw(self.core, self.fonts, fb, _pin_rows(self.hub, v.lang), v)
+        rows = _pin_rows(self.hub, v.lang) + [Row(KO_ZH(v.lang, "+ 새 핀", "+ 新引脚"), icon="pin")]
+        self.list.draw(self.core, self.fonts, fb, rows, v)
 
 
 # ── 핀 상세 (5쪽) ─────────────────────────────────────────────────────
 
 class PinDetail(GpioScreen):
     app_id = "pindetail"
-    uses = frozenset({"left", "right", "up", "down", "enter", "zero"})
+    uses = frozenset({"left", "right", "up", "down", "enter", "zero", "del"})
     repeat = True
     wants_pinctrl = True
-    PAGES = 5
+    PAGES = 6
 
     def __init__(self, core, fonts, svc, name: str):
         super().__init__(core, fonts, svc)
@@ -140,7 +152,12 @@ class PinDetail(GpioScreen):
             h.append(("0", tr(lang, "off")))
         elif self.page == 4:
             h.append(("OK", KO_ZH(lang, "오늘/7일", "今天/7天")))
+        elif self.page == 5 and self._editable():
+            h.append(("OK", KO_ZH(lang, "고치기", "编辑")))
         return h
+
+    def _editable(self) -> bool:
+        return self.hub is not None and self.hub.is_lcd_pin(self.name)
 
     def key(self, cmd, v):
         base, _, rep = cmd.partition(":")
@@ -154,10 +171,19 @@ class PinDetail(GpioScreen):
             return None
         if self.hub is None:
             return None
+        if base == "del":                                # 어느 쪽에서든 Del = 이 핀 지우기
+            from .edit_apps import PinEdit
+            return delete_via(PinEdit(self.core, self.fonts, self.svc, self.name, v.lang), v, pop=True)
         spec = self.hub.gpio.spec(self.name)
         if self.page == 4 and base == "enter":
             self.src_days = 7 if self.src_days == 1 else 1
             return None
+        if self.page == 5 and base == "enter":
+            if not self._editable():
+                return Outcome(toast=(spec.title if spec else self.name,
+                                      KO_ZH(v.lang, "config.toml 핀이라 보기만 해요", "config.toml 的引脚只能查看")))
+            from .edit_apps import PinEdit
+            return Outcome(push=PinEdit(self.core, self.fonts, self.svc, self.name, v.lang))
         if self.page != 0 or spec is None or not spec.is_output:
             return None
         g = self.hub.gpio
@@ -182,10 +208,14 @@ class PinDetail(GpioScreen):
 
     def render(self, fb, v):
         if self.hub is None or self.hub.gpio.spec(self.name) is None:
-            self.no_gpio(fb, v)
+            if self.hub is not None:
+                _text(self.core, self.fonts, fb, KO_ZH(v.lang, "핀이 없어요", "没有这个引脚"), W // 2, 50,
+                      _faces(v.lang)[0], v.theme.accent, "center")
+            else:
+                self.no_gpio(fb, v)
             return
         self.hub.stats.flush(self.hub.clock(), self._wall(v))
-        [self._now, self._hour, self._heat, self._week, self._sources][self.page](fb, v)
+        [self._now, self._hour, self._heat, self._week, self._sources, self._setup][self.page](fb, v)
         # 쪽 점
         for i in range(self.PAGES):
             self.core.fill_rect(fb, 60 + i * 9, 113, 5, 2, v.theme.accent if i == self.page else v.theme.dim)
@@ -294,6 +324,29 @@ class PinDetail(GpioScreen):
             _text(self.core, self.fonts, fb, fmt.compact(vals["changes"]), x + 7, 28, small, t.fg, "center")
             wd = datetime.strptime(key, "%Y-%m-%d").weekday()
             _text(self.core, self.fonts, fb, names[wd], x + 7, 92, small, t.dim, "center")
+
+    def _setup(self, fb, v):
+        """6쪽: 이 핀의 설정. LCD에서 만든 핀이면 Enter로 고친다."""
+        t = v.theme
+        _, small = _faces(v.lang)
+        spec = self.hub.gpio.spec(self.name)
+        lines = [(KO_ZH(v.lang, "이름", "名称"), f"{spec.title} ({spec.name})"),
+                 (KO_ZH(v.lang, "핀", "引脚"), f"GPIO{spec.pin} · #{BCM_TO_PHYS.get(spec.pin, '?')}"),
+                 (KO_ZH(v.lang, "모드", "模式"), fmt.mode_name(spec.mode, v.lang))]
+        if spec.mode in ("out", "pwm", "buzzer"):
+            lines.append((KO_ZH(v.lang, "켜짐 신호", "有效电平"), "HIGH" if spec.active_high else "LOW"))
+        if spec.auto_off_min:
+            lines.append((KO_ZH(v.lang, "자동 끄기", "自动关闭"), fmt.dur(spec.auto_off_min * 60, v.lang)))
+        if spec.mode in ("in", "count"):
+            lines.append((KO_ZH(v.lang, "풀", "上下拉"), spec.pull))
+        if spec.watts:
+            lines.append((KO_ZH(v.lang, "전력", "功率"), f"{spec.watts:g}W"))
+        for i, (k, val) in enumerate(lines[:6]):
+            y = 17 + i * 13
+            _text(self.core, self.fonts, fb, k, 6, y, small, t.dim)
+            _text(self.core, self.fonts, fb, val, 154, y, small, t.fg, "right")
+        note = KO_ZH(v.lang, "LCD에서 만든 핀", "在 LCD 上创建") if self._editable() else "config.toml"
+        _text(self.core, self.fonts, fb, note, W // 2, 98, small, t.accent, "center")
 
     def _sources(self, fb, v):
         t = v.theme
@@ -649,7 +702,7 @@ class PulseApp(GpioScreen):
 
 class ScenesApp(GpioScreen):
     app_id = "scenes"
-    uses = frozenset({"up", "down", "enter"})
+    uses = frozenset({"up", "down", "enter", "right", "del"})
     repeat = True
 
     def __init__(self, core, fonts, svc):
@@ -657,17 +710,34 @@ class ScenesApp(GpioScreen):
         self.list = ListView()
 
     def hints(self, lang):
-        return [("left", tr(lang, "back")), ("OK", tr(lang, "run"))]
+        return [("left", tr(lang, "back")), ("OK", tr(lang, "run")), ("right", KO_ZH(lang, "고치기", "编辑"))]
 
     def _scenes(self):
         return list(self.hub.scenes.scenes.values()) if self.hub else []
 
     def key(self, cmd, v):
+        if self.hub is None:
+            return None
         sc = self._scenes()
         base = cmd.split(":")[0]
         if base in ("up", "down"):
-            self.list.move(-1 if base == "up" else 1, len(sc))
-        elif base == "enter" and sc:
+            self.list.move(-1 if base == "up" else 1, len(sc) + 1)
+            return None
+        self.list.clamp(len(sc) + 1)
+        if base == "del" and self.list.sel < len(sc):
+            from .edit_apps import SceneEdit
+            return delete_via(SceneEdit(self.core, self.fonts, self.svc, sc[self.list.sel].name, v.lang), v)
+        if base in ("enter", "right") and self.list.sel >= len(sc):      # "+ 새 장면"
+            from .edit_apps import SceneEdit
+            return Outcome(push=SceneEdit(self.core, self.fonts, self.svc, None, v.lang))
+        if base == "right":
+            s = sc[self.list.sel]
+            if not self.hub.is_lcd_scene(s.name):
+                return Outcome(toast=(s.title, KO_ZH(v.lang, "config.toml 장면이라 보기만 해요",
+                                                     "config.toml 的场景只能查看")))
+            from .edit_apps import SceneEdit
+            return Outcome(push=SceneEdit(self.core, self.fonts, self.svc, s.name, v.lang))
+        if base == "enter" and sc:
             s = sc[self.list.sel]
             err = self.hub.scenes.run(s.name, "scene", v.now)
             return Outcome(toast=(KO_ZH(v.lang, "장면", "场景") + f" · {s.title}",
@@ -680,14 +750,13 @@ class ScenesApp(GpioScreen):
     def render(self, fb, v):
         t = v.theme
         ui, small = _faces(v.lang)
-        sc = self._scenes()
-        if not sc:
-            _text(self.core, self.fonts, fb, KO_ZH(v.lang, "장면이 없어요", "没有场景"), W // 2, 44, ui, t.accent,
-                  "center")
-            _text(self.core, self.fonts, fb, "[scene.<이름>]", W // 2, 66, small, t.fg, "center")
+        if self.hub is None:
+            self.no_gpio(fb, v)
             return
+        sc = self._scenes()
         last = self.hub.scenes.last_run[0] if self.hub.scenes.last_run else None
         rows = [Row(s.title, ("● " if s.name == last else "") + f"{len(s.pins)}", icon="scene") for s in sc]
+        rows.append(Row(KO_ZH(v.lang, "+ 새 장면", "+ 新场景"), icon="scene"))
         self.list.draw(self.core, self.fonts, fb, rows, v)
 
 
@@ -710,7 +779,7 @@ def _target_label(hub, target: str) -> str:
 
 class SchedulesApp(GpioScreen):
     app_id = "schedules"
-    uses = frozenset({"up", "down", "enter", "zero"})
+    uses = frozenset({"up", "down", "enter", "zero", "del"})
     repeat = True
 
     def __init__(self, core, fonts, svc):
@@ -735,6 +804,8 @@ class SchedulesApp(GpioScreen):
         elif base == "enter":
             idx = self.list.sel if self.list.sel < len(items) else None
             return Outcome(push=ScheduleEdit(self.core, self.fonts, self.svc, idx, v))
+        elif base == "del" and self.list.sel < len(items):
+            return delete_via(ScheduleEdit(self.core, self.fonts, self.svc, self.list.sel, v), v)
         elif base == "zero" and self.list.sel < len(items):
             lst = [dict(d) for d in v.state.schedules]
             lst[self.list.sel]["enabled"] = not lst[self.list.sel]["enabled"]
@@ -762,13 +833,14 @@ class SchedulesApp(GpioScreen):
 
 class ScheduleEdit(GpioScreen):
     app_id = "schedit"
-    uses = frozenset({"left", "right", "up", "down", "enter", "zero"})
+    uses = frozenset({"left", "right", "up", "down", "enter", "zero", "del"})
     repeat = True
     FIELDS = ("hh", "mm", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "target", "action", "enabled")
 
     def __init__(self, core, fonts, svc, index, v):
         super().__init__(core, fonts, svc)
         self.index = index
+        self.can_delete = index is not None
         if index is not None:
             self.item = ScheduleItem.from_dict(v.state.schedules[index])
         else:
@@ -836,12 +908,16 @@ class ScheduleEdit(GpioScreen):
                 lst[self.index] = it.to_dict()
             return Outcome(pop=True, setting=_setting("schedules", lst[:MAX_SCHEDULES]),
                            toast=(KO_ZH(v.lang, "예약 저장", "已保存定时"), f"{it.hh:02d}:{it.mm:02d}"))
-        if base == "zero":
-            if self.index is not None:
-                del lst[self.index]
-            return Outcome(pop=True, setting=_setting("schedules", lst),
-                           toast=(KO_ZH(v.lang, "예약", "定时"), KO_ZH(v.lang, "지웠어요", "已删除")))
+        if base in ("zero", "del"):
+            return self.delete(v)
         return None
+
+    def delete(self, v):
+        lst = [dict(d) for d in v.state.schedules]
+        if self.index is not None and self.index < len(lst):
+            del lst[self.index]
+        return Outcome(pop=True, setting=_setting("schedules", lst),
+                       toast=(KO_ZH(v.lang, "예약", "定时"), KO_ZH(v.lang, "지웠어요", "已删除")))
 
     def render(self, fb, v):
         t = v.theme

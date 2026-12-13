@@ -13,12 +13,13 @@ from typing import Callable
 
 from .actions import ActionRunner, SceneRunner
 from .backend import FakeBackend, make_backend
-from .fan import FanService
+from .fan import FanService, read_cpu_temp
 from .manager import GpioManager
 from .pinctrl import PinctrlPoller
 from .pinlog import PinLog, default_log_dir
 from .schedule import MinuteTicker, ScheduleItem, due, next_due
 from .stats import PinStats, default_stats_path
+from .userdefs import build_gpio
 
 TICK_S = 0.05
 SAVE_EVERY_S = 60.0
@@ -30,9 +31,11 @@ class GpioHub:
                  ui: Callable[[str], None] | None = None,
                  notify: Callable[[str, str], None] | None = None,
                  clock=time.monotonic, wall=time.time, pinctrl_runner=None, read_temp=None):
-        gcfg = cfg.gpio
+        self.base = cfg.gpio                     # config.toml의 GPIO 설정
+        self.lcd = cfg.lcd                       # 잠긴 핀 계산 (핀맵·대시보드·LCD 편집기)
+        self.warnings: list[str] = []
+        gcfg = build_gpio(self.base, state, cfg.lcd, self.warnings)
         self.cfg = gcfg
-        self.lcd = cfg.lcd                       # 잠긴 핀 계산 (핀맵·대시보드)
         self.state = state
         self.clock, self.wall = clock, wall
         self.notify = notify or (lambda t, b: None)
@@ -55,11 +58,78 @@ class GpioHub:
         self.scenes = SceneRunner(self.gpio, gcfg.scenes)
         self.actions = ActionRunner(self.gpio, self.scenes, ui=ui, notify=self.notify)
         self.ticker = MinuteTicker()
+        self._seqs: dict[str, list] = {}         # 핀 → [단계들, 다음 번호, 다음 시각, 출처] (모스 보내기)
+        from ..binds import BindEngine
+        self.config_binds = tuple(getattr(cfg, "binds", ()))
+        self.binds = BindEngine(self.actions, clock=clock, wall=wall, gpio=self.gpio,
+                                read_temp=read_temp or read_cpu_temp, long_s=gcfg.buttons.long_s)
+        self.warnings += self.binds.set_binds(self.config_binds, state.binds)
+        self.listeners.append(self.binds.on_pin_event)
         self._next_save = clock() + SAVE_EVERY_S
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.drain()
+
+    # ── LCD에서 바꾼 GPIO 설정 적용 ──
+    def rebuild(self) -> list[str]:
+        """상태 파일의 LCD 설정이 바뀌었을 때 핀·버튼·팬·장면을 다시 맞춘다. 경고 목록을 돌려준다."""
+        warns: list[str] = []
+        gcfg = build_gpio(self.base, self.state, self.lcd, warns)
+        with self._lock:
+            self.gpio.reconfigure(gcfg)
+            self.cfg = gcfg
+            for p in gcfg.pins:
+                self.stats.mode_of[p.name] = p.mode
+                self.log.gpio_of[p.name] = p.pin
+            self.fan.cfg = gcfg.fan
+            self.scenes.scenes = {s.name: s for s in gcfg.scenes}
+            self.drain()
+        self.binds.long_s = gcfg.buttons.long_s
+        warns += self.binds.set_binds(self.config_binds, self.state.binds)
+        self.warnings = warns
+        return warns
+
+    # ── 핀 켜고 끄기 줄 (모스 보내기) ──
+    def sequence(self, pin: str, steps, source: str = "morse", now: float | None = None) -> str | None:
+        """[(켜짐?, 초), …]를 차례로. 같은 핀에 하던 줄은 멈춘다."""
+        spec = self.gpio.spec(pin)
+        if spec is None:
+            return f"'{pin}' 핀이 없어요"
+        if spec.mode not in ("out", "pwm", "buzzer"):
+            return f"'{spec.title}'은 켜고 끌 수 있는 핀이 아니에요"
+        now = self.clock() if now is None else now
+        with self._lock:
+            self._seqs[pin] = [list(steps), 0, now, source]
+        return None
+
+    def sequencing(self, pin: str) -> bool:
+        return pin in self._seqs
+
+    def _tick_seqs(self, now: float) -> None:
+        for pin, seq in list(self._seqs.items()):
+            steps, i, nxt, source = seq
+            while i < len(steps) and now >= nxt:
+                on, dur = steps[i]
+                self.gpio.set(pin, "on" if on else "off", source, nxt, quiet=True)
+                nxt += dur
+                i += 1
+            seq[1], seq[2] = i, nxt
+            if i >= len(steps) and now >= nxt:
+                self.gpio.set(pin, "off", source, now)
+                del self._seqs[pin]
+
+    def is_lcd_pin(self, name: str) -> bool:
+        """LCD에서 만든 핀인지 (고칠 수 있는지)."""
+        return any(isinstance(d, dict) and d.get("name") == name for d in self.state.gpio_pins) \
+            and self.cfg.editable(f"pin:{name}")
+
+    def is_lcd_scene(self, name: str) -> bool:
+        return any(isinstance(d, dict) and d.get("name") == name for d in self.state.gpio_scenes) \
+            and self.cfg.editable(f"scene:{name}")
+
+    def reload_binds(self) -> list[str]:
+        return self.binds.set_binds(self.config_binds, self.state.binds)
 
     # ── 알림 ──
     def _notice(self, name: str, what: str) -> None:
@@ -99,7 +169,10 @@ class GpioHub:
             self.gpio.tick(now)
             self.scenes.tick(now)
             self.fan.tick(now)
+            self._tick_seqs(now)
+            self.binds.tick(now)
             for minute in self.ticker.step(wall):
+                self.binds.on_minute(minute)
                 for it in due(self.schedules(), minute):
                     err = self.actions.run(it.action_text(), "schedule", now)
                     if err:

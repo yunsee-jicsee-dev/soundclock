@@ -130,7 +130,7 @@ def test_config_ui_favorites_and_default_file_touches_no_pins(tmp_path):
     cfg, warns = load_config(p)            # 기본 파일을 만든다
     cfg, warns = load_config(p)
     assert warns == [] and cfg.gpio.pins == () and cfg.gpio.enabled
-    assert cfg.ui.favorites == ("home", "freq", "spectrum", "eye", "settings")
+    assert cfg.ui.favorites == ("home", "freq", "spectrum", "eye", "settings", "alarm", "timer", "pins", "binds")
     p.write_text('[ui]\nfavorites = ["tuner", "pins"]\nidle_home_s = 10\n[gpio.pins.x]\npin = 4\n',
                  encoding="utf-8")
     cfg, warns = load_config(p)

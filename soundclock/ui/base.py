@@ -55,6 +55,7 @@ class Screen:
     uses: frozenset = frozenset()
     repeat = False                # 누르고 있기(반복)를 받을지
     wants_pinctrl = False         # 그려질 때 pinctrl 읽기가 필요한지
+    pending: "Outcome | None" = None   # tick에서 화면을 옮길 때 (컨트롤러가 가져간다)
 
     def __init__(self, core, fonts, svc=None):
         self.core, self.fonts, self.svc = core, fonts, svc
@@ -127,7 +128,8 @@ def draw_hints(core, fonts, fb, hints: list[tuple[str, str]], v) -> None:
     core.fill_rect(fb, 0, HINT_Y, W, 1, t.dim)
     x = 2
     for key, label in hints:
-        glyphs = {"left": ["left"], "right": ["right"], "lr": ["left", "right"], "ud": ["up", "down"]}.get(key)
+        glyphs = {"left": ["left"], "right": ["right"], "lr": ["left", "right"], "ud": ["up", "down"],
+                  "up": ["up"], "down": ["down"]}.get(key)
         if glyphs:
             bw = 4 + 4 * len(glyphs)
         else:
@@ -250,11 +252,13 @@ class MenuScreen(Screen):
     uses = frozenset({"up", "down", "enter", "right"})
     repeat = True
 
-    def __init__(self, core, fonts, svc, app_id: str, items: list[str]):
+    def __init__(self, core, fonts, svc, app_id: str, items: list[str], ready=None):
         super().__init__(core, fonts, svc)
         self.app_id = app_id
         self.items = list(items)
         self.list = ListView()
+        # 만든 앱인지 (registry가 알려 준다). 없으면 단계 번호로 본다.
+        self.ready = ready or (lambda sid: not (appids.app(sid) and appids.app(sid).stage > 1))
 
     def corner(self, v) -> str:
         return f"{self.list.sel + 1}/{len(self.items)}"
@@ -269,8 +273,7 @@ class MenuScreen(Screen):
             return None
         if base in ("enter", "right") and self.items:
             item = self.items[self.list.sel]
-            a = appids.app(item)
-            if a is not None and a.stage > 1:
+            if not self.ready(item):
                 return Outcome(push=ComingSoon(self.core, self.fonts, self.svc, item))
             return Outcome(push=item)
         return None
@@ -286,7 +289,7 @@ class MenuScreen(Screen):
             else:
                 a = appids.app(item)
                 out.append(Row(appids.title(item, lang), icon=a.icon if a else "list",
-                               dim=bool(a and a.stage > 1)))
+                               dim=not self.ready(item)))
         return out
 
     def render(self, fb, v):

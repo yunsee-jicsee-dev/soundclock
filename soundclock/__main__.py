@@ -56,6 +56,13 @@ def main(argv: list[str] | None = None) -> int:
         from .hw.audio import list_inputs_text
         print(list_inputs_text())
         return 0
+    if not args.test_pattern:
+        from .render.text import missing_fonts
+        lost = missing_fonts(FONTS_DIR)
+        if lost:
+            print(f"글꼴 파일이 없어요: {FONTS_DIR}\n  없는 것: {', '.join(lost)}\n"
+                  "  SOUND CLOCK 1 폴더의 assets/fonts를 이 폴더의 assets/ 안에 복사해 주세요.", file=sys.stderr)
+            return 1
     if args.gallery is not None:
         from .gallery import render_gallery
         from .render.core import load_core
@@ -76,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     for w in warns:
         print(f"설정 경고: {w}", file=sys.stderr)
     from . import instance
-    lock = instance.acquire_single_instance(instance.lock_path())   # 프로그램이 끝날 때까지 들고 있음
+    lock = instance.acquire_all(instance.lock_paths())   # 프로그램이 끝날 때까지 들고 있음
     if lock is None:
         print("SOUND CLOCK이 이미 실행 중이에요. 먼저 끄고 다시 실행해 주세요: pkill -f 'python3 -m soundclock'",
               file=sys.stderr)
@@ -129,9 +136,12 @@ def _open_gpio(cfg, state, no_gpio: bool, holder):
     import time as _time
     try:
         from .gpio.hub import GpioHub
-        return GpioHub(cfg, state, no_gpio=no_gpio,
-                       ui=lambda c: holder["app"].handle_lcd_command(c, _time.monotonic()) if "app" in holder else None,
-                       notify=lambda t, b: holder["app"].on_gpio_notice(t, b) if "app" in holder else None)
+        hub = GpioHub(cfg, state, no_gpio=no_gpio,
+                      ui=lambda c: holder["app"].handle_lcd_command(c, _time.monotonic()) if "app" in holder else None,
+                      notify=lambda t, b: holder["app"].on_gpio_notice(t, b) if "app" in holder else None)
+        for w in hub.warnings:
+            log.warning("%s", w)
+        return hub
     except Exception as e:
         log.error("GPIO를 시작하지 못해서 GPIO 없이 계속해요: %s", e)
         return None

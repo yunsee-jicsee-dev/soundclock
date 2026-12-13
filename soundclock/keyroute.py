@@ -15,6 +15,7 @@ BACK_KEY = "KEY_ESC"            # 2차: "뒤로" (홈에서는 조작 모드 끝
 EXIT_KEY = BACK_KEY
 NUMBER_PAGES = {**{f"KEY_{i}": i - 1 for i in range(1, 10)}, **{f"KEY_KP{i}": i - 1 for i in range(1, 10)}}
 ZERO_KEYS = ("KEY_0", "KEY_KP0")
+DEL_KEYS = ("KEY_DELETE", "KEY_KPDOT")   # 숫자패드 Del(.)도 같이
 
 
 @dataclass(frozen=True)
@@ -33,7 +34,7 @@ class Act(Enum):
 @dataclass(frozen=True)
 class Route:
     act: Act
-    command: str | None = None     # "toggle", "left", "right", "up", "down", "enter", "back", "zero",
+    command: str | None = None     # "toggle", "left", "right", "up", "down", "enter", "back", "zero", "del",
                                    # "page0"~"page8", 방향키 반복은 "up:rep"처럼, 시간 초과는 "exit"
 
 
@@ -70,7 +71,7 @@ class KeyRouter:
 
     def _is_lcd_key(self, code: str) -> bool:
         return (code in self.toggle_keys or code in ARROWS or code in ENTER_KEYS or code == BACK_KEY
-                or code in NUMBER_PAGES or code in ZERO_KEYS)
+                or code in NUMBER_PAGES or code in ZERO_KEYS or code in DEL_KEYS)
 
     def _lcd_command(self, ev: KeyEvent) -> str | None:
         if ev.value == 2 and ev.code in ARROWS:
@@ -89,6 +90,8 @@ class KeyRouter:
             return f"page{NUMBER_PAGES[ev.code]}"
         if ev.code in ZERO_KEYS:
             return "zero"
+        if ev.code in DEL_KEYS:
+            return "del"
         return None
 
     def tick(self, now: float) -> str | None:

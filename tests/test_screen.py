@@ -51,7 +51,7 @@ def test_nav_wraps_and_backward_slide_composes_from_left():
     s = ctl()
     s.frame(0.0, WALL, None, 0, False)
     s.nav(-1, 0.0)
-    assert s.state.page == 4
+    assert s.state.page == 8                               # 기본 즐겨찾기 9칸
     fb_mid = s.frame(0.05, WALL, None, 0, False).copy()
     steps(s, 0.05, 1.0)
     end = s.frame(1.05, WALL, None, 0, False)

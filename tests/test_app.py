@@ -140,10 +140,14 @@ def test_lcd_mode_and_mic_notifications(tmp_path):
 def test_lcd_navigation_and_enter_toast(tmp_path):
     app, f = make_app(tmp_path)
     app.handle_lcd_command("left", 0.0)
-    assert app.state.page == 4                                    # 시계에서 왼쪽 → 설정
+    assert app.state.page == 8                                    # 시계에서 왼쪽 → 마지막 칸 (9칸)
     app.screen.frame(0.0, app.wall(), None, 0, False)
     for k in range(10):
         app.screen.frame(0.05 * (k + 1), app.wall(), None, 0, False)
+    app.handle_lcd_command("page4", 0.6)
+    assert app.state.page == 4                                    # 숫자 5 → 설정
+    for k in range(8):
+        app.screen.frame(0.6 + 0.05 * (k + 1), app.wall(), None, 0, False)
     app.handle_lcd_command("down", 1.0)                           # 소리 명령 줄
     app.handle_lcd_command("enter", 1.0)
     assert app.state.notes_enabled is False and f.screen_toasts[-1] == ("소리 명령", "꺼짐")

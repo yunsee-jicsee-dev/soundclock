@@ -44,6 +44,7 @@ class View:
     clock_fade: float = 1.0
     now: float = 0.0                                   # monotonic (앱 화면의 시간 계산용)
     svc: object = None                                 # GPIO 묶음 등 (ui.base.Services)
+    favorites: tuple = ()                              # 지금 즐겨찾기 칸들
 
 
 def _faces(lang: str) -> tuple[tuple[str, int], tuple[str, int]]:
@@ -147,6 +148,15 @@ def _ghost_mask(fonts, size: int) -> np.ndarray:
 
 def _clock(core, fonts, fb, v: View):
     t = v.theme
+    clocks = getattr(v.svc, "clocks", None) if v.svc is not None else None
+    if clocks is not None and clocks.sunrise is not None:
+        from .faces import draw_sunrise
+        draw_sunrise(core, fb, clocks.sunrise)
+    face = getattr(v.state, "home_face", "nixie")
+    if face != "nixie":
+        from .faces import draw_face
+        if draw_face(face, core, fonts, fb, v):
+            return
     ui, _ = _faces(v.lang)
     prefix, digits = clock_text(v.wall, v.clock_24h, v.lang)
     size, pad, ink_y = 46, 4, 26            # glow 2 → 마스크 여백 4, 숫자 잉크는 y=26부터

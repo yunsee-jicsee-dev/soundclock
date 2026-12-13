@@ -65,12 +65,14 @@ def test_enter_opens_menu_and_categories_and_back_returns(tmp_path):
     assert e.s.navigator.at_root and e.s.top_id == "home"
 
 
-def test_stage_two_app_opens_coming_soon_and_renders(tmp_path):
+def test_later_stage_app_opens_coming_soon_and_renders(tmp_path):
     e = Env(tmp_path)
     e.cmd("enter", "enter")                                     # 시계 묶음
-    e.cmd("enter")                                              # 시계 모양 (2단계)
+    e.cmd("enter")                                              # 시계 모양 (2단계에서 생김)
+    assert e.s.top_id == "faces" and not isinstance(e.s.navigator.top, ComingSoon)
+    e.cmd("back", "back", "down", "enter", "down", "enter")     # 소리 → 튜너 (3단계)
     top = e.s.navigator.top
-    assert isinstance(top, ComingSoon) and top.app_id == "faces"
+    assert isinstance(top, ComingSoon) and top.app_id == "tuner"
     fb = e.frame()
     assert fb.shape == (128, 160) and len(np.unique(fb)) > 2
 

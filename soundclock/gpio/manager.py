@@ -77,6 +77,15 @@ class _Pin:
         return "1" if self.level > 0 else "0"
 
 
+# 장치에 닿는 칸 (이것이 바뀌면 장치를 닫고 다시 연다)
+_DEVICE_FIELDS = ("pin", "mode", "active_high", "initial", "pull", "bounce_ms", "passive", "min_us", "max_us",
+                  "edge")
+
+
+def _same_device(a: PinSpec, b: PinSpec) -> bool:
+    return all(getattr(a, f) == getattr(b, f) for f in _DEVICE_FIELDS)
+
+
 class GpioManager:
     def __init__(self, cfg: GpioConfig, backend, *, clock: Callable[[], float] = time.monotonic,
                  wall: Callable[[], float] = time.time,
@@ -99,28 +108,84 @@ class GpioManager:
         now, w = clock(), wall()
         self.pins: dict[str, _Pin] = {}
         for spec in cfg.pins:
-            p = _Pin(spec, now)
-            self.pins[spec.name] = p
-            try:
-                p.dev = backend.open(spec, self._edge_cb(spec.name))
-            except Exception as e:
-                p.error = str(e).splitlines()[0][:40] if str(e) else type(e).__name__
-                continue
-            if spec.mode in ("in", "count"):
-                try:
-                    p.level = 1.0 if p.dev.read() else 0.0
-                except Exception:
-                    pass
-            p.last_wall = w
-        for role, pin in cfg.buttons.pins().items():
-            try:
-                self._button_devs.append(backend.open_button(pin, cfg.buttons.pull, self._button_cb(role)))
-            except Exception:
-                pass
+            self.pins[spec.name] = self._open_pin(spec, now, w)
+        self._open_buttons(cfg.buttons)
         for p in self.pins.values():
             if p.dev is not None:
                 self.on_event(PinEvent(p.spec.name, "-", p.text(), "start", now, w,
                                        on_after=p.on, duty=self._duty(p)))
+
+    def _open_pin(self, spec: PinSpec, now: float, w: float) -> _Pin:
+        p = _Pin(spec, now)
+        try:
+            p.dev = self.backend.open(spec, self._edge_cb(spec.name))
+        except Exception as e:
+            p.error = str(e).splitlines()[0][:40] if str(e) else type(e).__name__
+            return p
+        if spec.mode in ("in", "count"):
+            try:
+                p.level = 1.0 if p.dev.read() else 0.0
+            except Exception:
+                pass
+        p.last_wall = w
+        return p
+
+    def _open_buttons(self, buttons) -> None:
+        for role, pin in buttons.pins().items():
+            try:
+                self._button_devs.append(self.backend.open_button(pin, buttons.pull, self._button_cb(role)))
+            except Exception:
+                pass
+
+    def _close_buttons(self) -> None:
+        for d in self._button_devs:
+            try:
+                d.close()
+            except Exception:
+                pass
+        self._button_devs = []
+        self._held.clear()
+
+    # ── 다시 설정 (LCD에서 핀을 더하거나 고치거나 지울 때) ──
+    def reconfigure(self, cfg: GpioConfig, source: str = "lcd") -> None:
+        """핀 목록을 새 설정으로 맞춘다. 장치에 닿는 칸이 그대로면 장치를 다시 열지 않는다."""
+        now, w = self.clock(), self.wall()
+        events: list[PinEvent] = []
+        new_specs = {s.name: s for s in cfg.pins}
+        with self._lock:
+            for name, p in list(self.pins.items()):
+                ns = new_specs.get(name)
+                if ns is not None and _same_device(p.spec, ns):
+                    p.spec = ns
+                    continue
+                if p.dev is not None:
+                    if p.spec.is_output and p.on and p.spec.mode != "servo":
+                        try:
+                            events += self._apply(p, 0.0, None, source, now)
+                        except Exception:
+                            pass
+                    try:
+                        p.dev.close()
+                    except Exception:
+                        pass
+                    p.dev = None
+                del self.pins[name]
+            # 이전 핀을 다 닫은 뒤에 새 핀을 연다 (같은 번호를 다른 이름이 쓸 수 있게)
+            pins: dict[str, _Pin] = {}
+            for spec in cfg.pins:
+                p = self.pins.get(spec.name)
+                if p is None:
+                    p = self._open_pin(spec, now, w)
+                    if p.dev is not None:
+                        events.append(PinEvent(spec.name, "-", p.text(), source, now, w,
+                                               on_after=p.on, duty=self._duty(p)))
+                pins[spec.name] = p
+            self.pins = pins
+            if cfg.buttons != self.cfg.buttons:
+                self._close_buttons()
+                self._open_buttons(cfg.buttons)
+            self.cfg = cfg
+        self._emit(events)
 
     # ── 읽기 ──
     @property
@@ -282,7 +347,9 @@ class GpioManager:
     def _edge_cb(self, name: str):
         def cb(active: bool) -> None:
             t = self.clock()
-            p = self.pins[name]
+            p = self.pins.get(name)
+            if p is None:                       # 방금 지운 핀
+                return
             if p.spec.mode == "count":
                 with self._lock:
                     p.edges.append(t)
@@ -304,8 +371,8 @@ class GpioManager:
         while self._inputs:
             name, active, t, w = self._inputs.popleft()
             with self._lock:
-                p = self.pins[name]
-                if (p.level > 0) == active:
+                p = self.pins.get(name)
+                if p is None or (p.level > 0) == active:
                     continue
                 old_text, old_on = p.text(), p.on
                 p.level = 1.0 if active else 0.0
@@ -413,9 +480,4 @@ class GpioManager:
                     except Exception:
                         pass
                     p.dev = None
-            for d in self._button_devs:
-                try:
-                    d.close()
-                except Exception:
-                    pass
-            self._button_devs = []
+            self._close_buttons()
