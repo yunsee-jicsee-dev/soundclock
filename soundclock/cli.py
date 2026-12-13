@@ -1,4 +1,4 @@
-"""터미널 명령: gpio · do · status.
+"""터미널 명령: gpio · do · status · zero.
 
   python3 -m soundclock gpio                      # 등록 핀 표 (실행 중일 때)
   python3 -m soundclock gpio pinout               # 40핀 그림
@@ -6,7 +6,8 @@
   python3 -m soundclock gpio log [핀] [-n N] [--csv]
   python3 -m soundclock gpio <핀> on|off|toggle|pulse[:ms]|N%|Ndeg
   python3 -m soundclock do <동작>                 # gpio:lamp:on, scene:movie, open:pins ...
-  python3 -m soundclock status
+  python3 -m soundclock status                    # 화면·온도·켜진 핀 + 제로·인터넷 한 줄씩
+  python3 -m soundclock zero                      # 제로 연결 자세히 (SSH로 점검할 때)
 
 stats·log는 꺼져 있어도 pinstats.json과 기록 파일을 직접 읽는다. 나머지는 실행 중이어야 한다.
 """
@@ -120,6 +121,50 @@ def cmd_status(out, path) -> int:
         lines.append(f"켜진 출력 핀: {', '.join(r['pins_on']) or '없음'}")
     if r.get("next_schedule"):
         lines.append(f"다음 예약: {r['next_schedule']}")
+    z = r.get("zero")
+    if isinstance(z, dict):
+        lines.append("제로: " + _zero_line(z))
+    n = r.get("net")
+    if isinstance(n, dict):
+        inet = "확인 중" if n.get("online") is None else ("연결됨" if n.get("online") else "끊김")
+        via = f" ({n['route']})" if n.get("route") else ""
+        lines.append(f"인터넷: {inet}{via}" + (" · USB로 새는 중! (LCD: 제로 연결 → 인터넷 길 되찾기)"
+                                              if n.get("hijack") else ""))
+    _out("\n".join(lines), out)
+    return 0
+
+
+def _zero_line(z: dict) -> str:
+    line = str(z.get("state", ""))
+    if z.get("online") and isinstance(z.get("latency_ms"), (int, float)):
+        line += f" · {z['latency_ms']:.0f}ms"
+    return line
+
+
+def cmd_zero(out, path) -> int:
+    from .net.text import throttle_text
+    r = _ask({"cmd": "zero"}, path)
+    if r is None:
+        _out(NOT_RUNNING, out)
+        return 1
+    if not r.get("ok"):
+        _out(r.get("error", "실패했어요"), out)
+        return 2
+    lines = [f"제로: {_zero_line(r)}"]
+    if r.get("host") or r.get("model"):
+        lines.append(f"이름: {r.get('host', '')} · {r.get('model', '')}")
+    if r.get("online"):
+        lines.append(f"길: {r.get('path', '')} {r.get('addr', '')}")
+        temp = r.get("temp")
+        lines.append(("온도: " + (f"{temp:.1f}°C" if isinstance(temp, (int, float)) else "-"))
+                     + " · 전원: " + throttle_text(r.get("throttled"), "ko"))
+    elif r.get("paired"):
+        if r.get("problem"):
+            lines.append(f"까닭: {r['problem']}")
+        lines.append("찾는 주소: " + (", ".join(r.get("addrs") or []) or "-"))
+        lines.append("할 일: 제로 전원과 데이터 케이블(가운데 USB 포트)을 확인, LCD 제로 연결 → 도움말")
+    else:
+        lines.append("할 일: LCD 메뉴 → 제로 → 제로 연결 → 찾기 · 짝 맺기")
     _out("\n".join(lines), out)
     return 0
 
@@ -209,6 +254,8 @@ def main(argv: list[str], out=None, path: Path | None = None) -> int:
     top, rest = argv[0], argv[1:]
     if top == "status":
         return cmd_status(out, path)
+    if top == "zero":
+        return cmd_zero(out, path)
     if top == "do":
         if len(rest) != 1:
             _out("사용법: python3 -m soundclock do <동작>   예) do gpio:lamp:on", out)
@@ -250,6 +297,17 @@ def log_rows(events, name: str | None, n: int) -> list[dict]:
             for e in rows]
 
 
+def zero_info(z) -> dict:
+    """제로 연결 상태 (소켓으로 보낼 수 있는 값만)."""
+    st = z.status if z.online else {}
+    r = z.route
+    return {"paired": z.paired, "enabled": z.enabled, "online": z.online, "state": z.state_text("ko"),
+            "host": z.hello.get("host") or z.store.hostname, "model": z.hello.get("model") or z.store.model,
+            "path": r.path if r else "", "addr": r.label() if r else "", "latency_ms": z.latency_ms,
+            "temp": st.get("temp"), "throttled": st.get("throttled"), "problem": z.problem,
+            "addrs": list(z.store.addrs)}
+
+
 def ctl_handler(app):
     """실행 중인 App에 붙는 소켓 처리기."""
     from .gpio.actions import parse_action
@@ -257,9 +315,19 @@ def ctl_handler(app):
     def handle(msg: dict) -> dict:
         cmd = msg.get("cmd")
         hub = app.hub
+        zero, net = getattr(app, "zero", None), getattr(app, "net", None)
+        if cmd == "zero":
+            if zero is None:
+                return {"ok": False, "error": "제로 연결을 못 써요 (프로그램을 다시 켜 보세요)"}
+            return {"ok": True, **zero_info(zero)}
         if cmd == "status":
             res = {"ok": True, "screen": app.screen.top_id, "theme": app.state.theme, "lcd_mode": app.lcd_mode,
                    "temp": None, "pins_on": None, "next_schedule": None}
+            if zero is not None:
+                res["zero"] = zero_info(zero)
+            if net is not None:
+                res["net"] = {"online": net.online, "route": net.routes[0].get("dev", "") if net.routes else "",
+                              "ssid": net.ssid, "hijack": bool(net.hijack)}
             if hub is not None:
                 res["temp"] = hub.fan.temp if hub.fan.temp is not None else hub.fan.read_temp()
                 res["pins_on"] = [n for n in hub.gpio.names if hub.gpio.spec(n).is_output and hub.gpio.is_on(n)]

@@ -99,7 +99,7 @@ class PinctrlPoller:
         now, w = self.clock(), self.wall()
         by_gpio = {}
         if self.gpio is not None:
-            by_gpio = {self.gpio.spec(n).pin: n for n in self.gpio.names}
+            by_gpio = {self.gpio.spec(n).pin: n for n in self.gpio.names if not n.startswith("zero.")}
         with self._lock:
             old = self.table
             self.error = err

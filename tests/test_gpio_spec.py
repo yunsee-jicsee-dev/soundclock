@@ -87,7 +87,7 @@ fade_s = 2
     sc = cfg.scene("movie")
     assert sc.title == "영화" and sc.pins == (("fan", "30%"),) and sc.fade_s == 2.0
     text = "\n".join(warns)
-    assert "buttons.back" in text and "버튼 up" in text and "ghost" in text and "3단계" in text
+    assert "buttons.back" in text and "버튼 up" in text and "ghost" in text and "LCD 장면에서" in text
 
 
 def test_fan_needs_output_pin_and_hysteresis():

@@ -426,6 +426,11 @@ class State:
     world: list = field(default_factory=lambda: ["Asia/Seoul", "Asia/Shanghai", "Europe/London",
                                                  "America/New_York", "UTC"])
     favorites: list = field(default_factory=list)       # LCD에서 고른 즐겨찾기 (비어 있으면 config 값)
+    # 제로·네트워크 (4단계)
+    zero_on: bool = True                                 # 짝 맺은 제로에 붙기
+    zero_off_mode: str = "keep"                          # 제로가 Pi 4와 끊기면: keep(그대로) · off(출력 끄기)
+    zero_pins: list = field(default_factory=list)       # 제로 핀 (gpio_pins와 같은 모양, 이름 앞 zero. 없이)
+    net_notify: bool = True                              # USB·랜선·Wi-Fi가 바뀌면 화면에 알리기
 
     @classmethod
     def from_config(cls, cfg: Config) -> "State":
@@ -494,6 +499,10 @@ _STATE_CHECKS = {
     "pomo": lambda v: (isinstance(v, list) and len(v) == 4 and all(_is_int(x) for x in v)
                        and 5 <= v[0] <= 90 and 1 <= v[1] <= 30 and 5 <= v[2] <= 60 and 2 <= v[3] <= 8),
     "favorites": lambda v: isinstance(v, list) and len(v) <= 9 and all(isinstance(x, str) for x in v),
+    "zero_on": lambda v: isinstance(v, bool),
+    "zero_off_mode": lambda v: v in ("keep", "off"),
+    "zero_pins": lambda v: isinstance(v, list),
+    "net_notify": lambda v: isinstance(v, bool),
     "world": lambda v: isinstance(v, list) and 1 <= len(v) <= 5 and all(isinstance(x, str) and 0 < len(x) <= 40
                                                                        for x in v),
 }
@@ -513,6 +522,7 @@ def load_state(path: Path, cfg: Config) -> State:
     state.schedules = [d for d in state.schedules if valid_schedule(d)][:MAX_SCHEDULES]
     # 자세한 검사는 GPIO·연결을 만들 때(경고와 함께) 한다. 여기서는 모양만 본다.
     state.gpio_pins = [d for d in state.gpio_pins if isinstance(d, dict)]
+    state.zero_pins = [d for d in state.zero_pins if isinstance(d, dict)]
     state.gpio_scenes = [d for d in state.gpio_scenes if isinstance(d, dict)]
     state.binds = [d for d in state.binds if isinstance(d, dict)]
     state.alarms = [dict(d, sunrise=bool(d.get("sunrise", False))) for d in state.alarms

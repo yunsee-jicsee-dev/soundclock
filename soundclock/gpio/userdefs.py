@@ -1,6 +1,7 @@
 """LCD에서 만든 GPIO 설정(상태 파일)을 config.toml 설정과 합친다.
 
-- 상태 파일: gpio_pins(핀 목록), gpio_scenes(장면 목록), gpio_buttons(역할 → 핀), gpio_fan(팬).
+- 상태 파일: gpio_pins(핀 목록), gpio_scenes(장면 목록), gpio_buttons(역할 → 핀), gpio_fan(팬),
+  zero_pins(제로 핀 목록 — 이름 앞에 "zero."가 붙고, 번호는 제로 쪽에서 따로 센다).
 - config.toml에서 온 것이 먼저다. 이름이나 핀 번호가 겹치는 LCD 쪽 항목은 빼고 경고한다.
 - 검사 규칙은 config와 똑같다 (spec.py의 _parse_* 함수를 그대로 쓴다).
 """
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from ..zero.backend import ZERO_LOCKED, ZERO_PREFIX
 from .spec import (BUTTON_ROLES, ButtonsConfig, FanConfig, GpioConfig, _parse_buttons, _parse_fan, _parse_pin,
                    _parse_scene, locked_pins)
 
@@ -111,6 +113,16 @@ def build_gpio(base: GpioConfig, state, lcd, warns: list[str]) -> GpioConfig:
         spec = _parse_pin(name, table, locked, used, warns)
         if spec is not None:
             pins[name] = spec
+    # 제로 핀
+    zused: dict[int, str] = {}
+    for d in list(getattr(state, "zero_pins", []) or [])[:MAX_USER_PINS]:
+        if not isinstance(d, dict) or not isinstance(d.get("name"), str):
+            warns.append("제로 핀 하나가 잘못돼서 빼요.")
+            continue
+        table = {k: v for k, v in d.items() if k not in ("name", "kind")}
+        spec = _parse_pin(d["name"], table, ZERO_LOCKED, zused, warns)
+        if spec is not None:
+            pins[ZERO_PREFIX + spec.name] = replace(spec, name=ZERO_PREFIX + spec.name)
     # 팬 (config에 [fan]이 없을 때만)
     fan = base.fan
     raw_fan = getattr(state, "gpio_fan", {}) or {}
@@ -137,8 +149,14 @@ def build_gpio(base: GpioConfig, state, lcd, warns: list[str]) -> GpioConfig:
 def free_pins(cfg: GpioConfig, lcd, keep: int | None = None) -> list[int]:
     """새로 쓸 수 있는 BCM 번호 (2~27, 잠기지 않고 아무도 안 쓰는 것). keep은 지금 고치는 핀의 번호."""
     locked = locked_pins(lcd)
-    taken = {p.pin for p in cfg.pins} | set(cfg.buttons.pins().values())
+    taken = {p.pin for p in cfg.pins if not p.name.startswith(ZERO_PREFIX)} | set(cfg.buttons.pins().values())
     return [n for n in range(2, 28) if n not in locked and (n not in taken or n == keep)]
+
+
+def free_zero_pins(cfg: GpioConfig, keep: int | None = None) -> list[int]:
+    """제로에서 새로 쓸 수 있는 BCM 번호."""
+    taken = {p.pin for p in cfg.pins if p.name.startswith(ZERO_PREFIX)}
+    return [n for n in range(2, 28) if n not in ZERO_LOCKED and (n not in taken or n == keep)]
 
 
 def button_dict(b: ButtonsConfig) -> dict:

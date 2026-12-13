@@ -164,6 +164,24 @@ class Row:
     dim: bool = False
 
 
+ROW_GAP = 5
+
+
+def fit_row(fonts, label: str, right: str, room: int, ui, small) -> tuple[str, str]:
+    """한 줄의 이름(왼쪽)과 값(오른쪽)이 겹치지 않게 줄인다. 짧은 쪽은 지키고 긴 쪽 끝을 …로."""
+    if not hasattr(fonts, "fit"):
+        return label, right
+    lw = fonts.width(label, *ui) if label else 0
+    rw = fonts.width(right, *small) if right else 0
+    gap = ROW_GAP if (label and right) else 0
+    if lw + rw + gap <= room:
+        return label, right
+    avail = room - gap
+    keep = min(lw, max(avail - rw, avail * 45 // 100))      # 이름은 적어도 45%
+    return (fonts.fit(label, *ui, keep) if label else label,
+            fonts.fit(right, *small, avail - keep) if right else right)
+
+
 class ListView:
     """한 줄 17px, 6줄 보임. 고른 줄 막대가 미끄러진다. 오른쪽 3px 스크롤 막대."""
 
@@ -229,13 +247,14 @@ class ListView:
             if r.icon:
                 core.blit_mask(fb, x, y + 3, icon_mask(r.icon), color)
                 x += 16
-            _text(core, fonts, fb, r.label, x, y + 3, ui, color, clip=(y + 1, y + self.row_h))
             rx = bw - 2
             if r.more:
                 _triangle(core, fb, rx - 3, y + 7, "right", color)
                 rx -= 8
-            if r.right:
-                _text(core, fonts, fb, r.right, rx, y + 4, small, t.bg if on_bar else t.accent, "right",
+            label, right = fit_row(fonts, r.label, r.right, rx - x, ui, small)
+            _text(core, fonts, fb, label, x, y + 3, ui, color, clip=(y + 1, y + self.row_h))
+            if right:
+                _text(core, fonts, fb, right, rx, y + 4, small, t.bg if on_bar else t.accent, "right",
                       clip=(y + 1, y + self.row_h))
         if n > self.visible:
             track = self.visible * self.row_h

@@ -103,6 +103,7 @@ class ScreenController:
         self._ctx: View | None = None
         self._slide_started = -math.inf      # nav를 막을지 판단하는 데만 쓰는 monotonic 시각
         self.toasts: list[Toast] = []
+        self.tick_results: list = []          # tick에서 생긴 설정·화면 명령 (App이 가져가 적용한다)
         self.ring = None                       # clocks.Ring: 알람·타이머가 울리는 중이면 화면을 덮는다
         self._toast_elapsed = 0.0
         self.toast_y = TOAST_HIDDEN
@@ -181,6 +182,12 @@ class ScreenController:
         self._since_manual = 0.0
         self._auto_entered = False
 
+    def wants_text(self) -> bool:
+        """지금 맨 위 화면이 글자 입력 칸인지 (키보드를 글자 입력 모드로)."""
+        if self.ring is not None:
+            return False
+        return "text" in self.registry.uses(self.navigator.top)[0]
+
     def command(self, cmd: str, now: float) -> CommandResult:
         """키 명령 하나 (left·right·up·down·enter·back·home·menu·zero·pageN, 반복은 ":rep")."""
         self._idle = 0.0
@@ -194,7 +201,8 @@ class ScreenController:
         top = self.navigator.top
         uses, repeat = self.registry.uses(top)
         base = cmd.split(":")[0]
-        screen_key = base in uses or (base.startswith("page") and "digits" in uses)
+        screen_key = (base in uses or (base.startswith("page") and "digits" in uses)
+                      or (base in ("char", "bksp") and "text" in uses))
         if self._blocked(now) and not screen_key and base not in ("up", "down"):
             return CommandResult()
         was_root = self.navigator.at_root
@@ -374,7 +382,9 @@ class ScreenController:
             out = getattr(scr, "pending", None)
             if out is not None:                     # tick에서 생긴 화면 이동 (예: 멜로디를 다 배움)
                 scr.pending = None
-                self._outcome(out, now)
+                res = self._outcome(out, now)
+                if res.setting is not None or res.ui:
+                    self.tick_results.append(res)
         except Exception:
             log.exception("화면 %s tick 오류", scr.app_id)
 

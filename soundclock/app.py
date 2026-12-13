@@ -36,18 +36,21 @@ SETTING_KEYS = ("theme", "source", "notes_enabled", "auto_page", "backlight", "l
                 "fan_mode", "pinlog_on", "schedules", "gpio_pins", "gpio_scenes", "gpio_buttons", "gpio_fan",
                 "binds", "volume", "clap_on", "clap_db", "knock_db", "knocks", "morse_out", "morse_wpm",
                 "morse_type", "alarms", "home_face", "chime", "alarm_sound", "alarm_pin", "snooze_min",
-                "sunrise_pin", "sunrise_min", "timer_s", "pomo", "world", "favorites")
-GPIO_DEF_KEYS = ("gpio_pins", "gpio_scenes", "gpio_buttons", "gpio_fan")
+                "sunrise_pin", "sunrise_min", "timer_s", "pomo", "world", "favorites",
+                "zero_on", "zero_off_mode", "zero_pins", "net_notify")
+GPIO_DEF_KEYS = ("gpio_pins", "gpio_scenes", "gpio_buttons", "gpio_fan", "zero_pins")
 LCD_ACTIONS = {"home": "home", "menu": "menu", "back": "back", "next": "right", "prev": "left"}
 
 
 class App:
     def __init__(self, cfg, state: State, state_path, *, display, audio, keyboard, vk, notifier, core, fonts,
-                 clock=time.monotonic, wall=datetime.now, hub=None, speaker=None):
+                 clock=time.monotonic, wall=datetime.now, hub=None, speaker=None, zero=None, net=None):
         self.cfg, self.state, self.state_path = cfg, state, state_path
         self.display, self.audio, self.keyboard, self.vk, self.notifier = display, audio, keyboard, vk, notifier
         self.core, self.fonts, self.clock, self.wall = core, fonts, clock, wall
         self.hub = hub
+        self.zero = zero                     # zero.link.ZeroLink (없으면 None)
+        self.net = net                       # net.monitor.NetMonitor (없으면 None)
         self.speaker = speaker if speaker is not None else SoundOut(volume=state.volume, clock=clock)
         self.listen = SoundCommands(state, fire=(hub.binds.fire if hub is not None else None),
                                     melodies=self._melodies, morse_wanted=self._morse_wanted,
@@ -58,7 +61,8 @@ class App:
                                   fire=(hub.binds.fire if hub is not None else None),
                                   set_pin=self._clock_pin, pin_value=self._clock_pin_value,
                                   on_ring=self._on_ring)
-        self.svc = Services(hub=hub, speaker=self.speaker, listen=self.listen, cfg=cfg, clocks=self.clocks)
+        self.svc = Services(hub=hub, speaker=self.speaker, listen=self.listen, cfg=cfg, clocks=self.clocks,
+                            zero=zero, net=net)
         self.screen = ScreenController(core, fonts, state, cfg.ui, intro=True, svc=self.svc)
         self.analyzer = Analyzer(cfg.audio)
         self.tracker = NoteCommandTracker(cfg.notes)
@@ -77,6 +81,42 @@ class App:
                                         timer=self._act_clock("timer"), stopwatch=self._act_clock("stopwatch"),
                                         alarm=self._act_clock("alarm"))
             hub.binds.sound_blocked = self.sound_blocked
+        if zero is not None:
+            zero.on_state = self._on_zero_state
+            zero.on_toast = self._on_zero_toast
+        if net is not None:
+            net.on_event = self._on_net_event
+            if zero is not None:
+                net.on_ifaces = zero.iface_changed
+
+    # ── 제로·네트워크 (연결 스레드·감시 스레드에서) ──
+    def _on_zero_state(self, online: bool, path: str) -> None:
+        from .net.text import zero_toast
+        if self.hub is not None:
+            self.hub.trigger("zero:online" if online else "zero:offline")
+        title, body = zero_toast(online, path, self.state.language)
+        self._on_screen(lambda t: self.screen.toast(title, body, t))
+        if not online:
+            self.notifier.show(title, body)
+
+    def _on_zero_toast(self, title: str, body: str) -> None:
+        from .net.text import msg
+        lang = self.state.language
+        t, b = msg(title, lang), msg(body, lang)
+        self._on_screen(lambda now: self.screen.toast(t, b, now))
+
+    def _on_net_event(self, ev) -> None:
+        from .net.text import event_toast
+        if ev.key and self.hub is not None:
+            self.hub.trigger(ev.key)
+        msg = event_toast(ev, self.state.language)
+        if msg is None:
+            return
+        if ev.kind == "hijack":
+            self.notifier.show(*msg)                 # 알림을 꺼도 이것은 알린다 (인터넷이 끊길 수 있다)
+        elif not self.state.net_notify:
+            return
+        self._on_screen(lambda t: self.screen.toast(msg[0], msg[1], t))
 
     def sound_blocked(self, now: float | None = None) -> bool:
         """소리 명령을 멈출 때: 입력이 Pi 소리이거나, 우리가 소리를 내는 중(과 그 뒤 0.3초), 알람이 울리는 중."""
@@ -326,6 +366,10 @@ class App:
         elif ch.key == "binds" and self.hub is not None:
             for w in self.hub.reload_binds():
                 log.warning("%s", w)
+        elif ch.key == "zero_on" and self.zero is not None:
+            self.zero.set_enabled(bool(ch.value))
+        elif ch.key == "zero_off_mode" and self.zero is not None:
+            self.zero.set_off_mode(str(ch.value))
         elif ch.key == "volume":
             self.speaker.volume = float(ch.value)
         elif ch.key in ("clap_db", "knock_db"):
@@ -386,7 +430,20 @@ class App:
             self.clocks.tick(now, wall)
         except Exception:
             log.exception("시계 오류")
-        return self.screen.frame(now, wall, self.latest, self.hold_progress, self.audio.status == "missing")
+        router = getattr(self.keyboard, "router", None)
+        if router is not None:
+            router.text_mode = self.screen.wants_text()
+        fb = self.screen.frame(now, wall, self.latest, self.hold_progress, self.audio.status == "missing")
+        while self.screen.tick_results:               # 화면 tick이 만든 설정 (예: 일이 끝난 뒤 저장)
+            res = self.screen.tick_results.pop(0)
+            try:
+                if res.setting is not None:
+                    self._apply_change(res.setting, now)
+                if res.ui:
+                    self._ui_cmd(res.ui, now)
+            except Exception:
+                log.exception("화면 결과 적용 오류")
+        return fb
 
     # ── 스레드 ────────────────────────────────────────────────────────
     def start(self) -> None:
@@ -403,6 +460,10 @@ class App:
         if self.hub is not None:
             self.hub.start()
             self.hub.binds.fire("start")
+        if self.net is not None:
+            self.net.start()
+        if self.zero is not None:
+            self.zero.start()
 
     def _analysis_loop(self) -> None:
         buf = self.audio.buf
@@ -462,6 +523,17 @@ class App:
             self.speaker.close()
         except Exception:
             log.exception("스피커 정리 오류")
+        if self.zero is not None:                       # GPIO보다 먼저: 제로 핀은 제로의 "끊기면" 설정을 따른다
+            self.zero.on_state = lambda online, path: None
+            try:
+                self.zero.stop()
+            except Exception:
+                log.exception("제로 연결 정리 오류")
+        if self.net is not None:
+            try:
+                self.net.stop()
+            except Exception:
+                log.exception("네트워크 감시 정리 오류")
         if self.hub is not None:
             try:
                 self.hub.close()                        # 출력 끄고 통계·기록 저장

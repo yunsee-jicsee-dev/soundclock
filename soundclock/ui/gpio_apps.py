@@ -8,6 +8,7 @@ from ..gpio.pinmap import BCM_TO_PHYS, header
 from ..gpio.schedule import DAY_NAMES, ScheduleItem
 from ..gpio.spec import locked_pins
 from ..gpio.stats import date_key
+from ..zero.backend import is_zero
 from ..render.pages import W, _faces, _text
 from . import fmt
 from .base import ListView, Outcome, Row, Screen, tr
@@ -53,14 +54,17 @@ class GpioScreen(Screen):
             _text(self.core, self.fonts, fb, self.hub.gpio.error[:26], W // 2, y, small, v.theme.accent, "center")
 
 
-def _pin_rows(hub, lang) -> list[Row]:
+def _pin_rows(hub, lang, names=None) -> list[Row]:
+    """핀 줄들. 제로 핀은 번호 앞에 Z, 제로가 끊겨 있으면 흐리게."""
     rows = []
-    for name in hub.gpio.names:
+    for name in hub.gpio.names if names is None else names:
         spec = hub.gpio.spec(name)
         err = hub.gpio.pin_error(name)
         val = "!" if err else fmt.state_text(spec.mode, hub.gpio.value(name), hub.gpio.is_on(name), lang)
-        rows.append(Row(spec.title, f"{val} · {spec.pin}", icon=fmt.MODE_ICONS.get(spec.mode, "pin"),
-                        more=True, dim=bool(err)))
+        zero = is_zero(name)
+        away = zero and not hub.gpio.remote_online(name)
+        rows.append(Row(spec.title, f"{val} · {'Z' if zero else ''}{spec.pin}",
+                        icon=fmt.MODE_ICONS.get(spec.mode, "pin"), more=True, dim=bool(err) or away))
     return rows
 
 
@@ -238,6 +242,9 @@ class PinDetail(GpioScreen):
         last = datetime.fromtimestamp(lw).strftime("%H:%M:%S") if lw else "--:--:--"
         _text(self.core, self.fonts, fb, f"{last} · {fmt.source_name(src, v.lang)}", 6, 40, small, t.fg)
         conf = [fmt.mode_name(spec.mode, v.lang), f"GPIO{spec.pin}(#{BCM_TO_PHYS[spec.pin]})"]
+        if is_zero(self.name):
+            conf.insert(0, KO_ZH(v.lang, "제로", "Zero") + ("" if g.remote_online(self.name)
+                                                          else KO_ZH(v.lang, " 끊김", " 断开")))
         if spec.mode in ("out", "pwm", "buzzer") and not spec.active_high:
             conf.append("LOW=ON")
         if spec.follow:
@@ -399,25 +406,36 @@ class PinMapApp(GpioScreen):
             self.activity = not self.activity
         return None
 
-    def _info(self, lcd_locked):
-        names = {}
-        if self.hub is not None:
-            for n in self.hub.gpio.names:
-                names[self.hub.gpio.spec(n).pin] = n
-        return names
+    # 바꿔 쓰는 곳 (제로 핀맵이 같은 그림을 쓴다)
+    def _names(self) -> dict:
+        """보일 등록 핀 (BCM → 이름). Pi 4 핀맵은 제로 핀을 뺀다."""
+        if self.hub is None:
+            return {}
+        return {self.hub.gpio.spec(n).pin: n for n in self.hub.gpio.names if not is_zero(n)}
+
+    def _locked(self) -> dict:
+        lcd = getattr(getattr(self.svc, "hub", None), "lcd", None)
+        return locked_pins(lcd) if lcd is not None else {}
+
+    def _table(self) -> dict:
+        return self.hub.poller.snapshot() if self.hub is not None else {}
+
+    def _table_note(self, v) -> str:
+        if self.hub is not None and not self.hub.poller.available:
+            return self.hub.poller.error or "pinctrl"
+        return ""
 
     def render(self, fb, v):
         t = v.theme
         ui, small = _faces(v.lang)
-        lcd = getattr(getattr(self.svc, "hub", None), "lcd", None)
-        locked = locked_pins(lcd) if lcd is not None else {}
-        names = self._info(locked)
-        table = self.hub.poller.snapshot() if self.hub is not None else {}
+        locked = self._locked()
+        names = self._names()
+        table = self._table()
         wall = self._wall(v)
         counts = {}
         if self.activity and self.hub is not None:
-            for n in self.hub.gpio.names:
-                counts[self.hub.gpio.spec(n).pin] = self.hub.stats.sum_days(n, wall, 1)["changes"]
+            for pin, n in names.items():
+                counts[pin] = self.hub.stats.sum_days(n, wall, 1)["changes"]
         top = max(list(counts.values()) + [1.0])
         rows = header()
         x0, ys = 10, (26, 37)
@@ -485,8 +503,9 @@ class PinMapApp(GpioScreen):
         mode = KO_ZH(v.lang, "보기: 활동(오늘 바뀐 수)", "视图: 活动") if self.activity else \
             KO_ZH(v.lang, "■등록 ▒잠김 □빈 핀", "■登记 ▒锁定 □空闲")
         _text(self.core, self.fonts, fb, mode, 6, 92, small, t.dim)
-        if self.hub is not None and not self.hub.poller.available:
-            _text(self.core, self.fonts, fb, self.hub.poller.error or "pinctrl", 154, 104, small, t.dim, "right")
+        note = self._table_note(v)
+        if note:
+            _text(self.core, self.fonts, fb, note[:30], 154, 104, small, t.dim, "right")
 
 
 # ── 핀 대시보드 (GPIO 0~27) ───────────────────────────────────────────
@@ -516,7 +535,7 @@ class DashboardApp(GpioScreen):
             self.cur = (self.cur + 7) % 28
         elif base == "enter" and self.hub is not None:
             for n in self.hub.gpio.names:
-                if self.hub.gpio.spec(n).pin == self.cur:
+                if self.hub.gpio.spec(n).pin == self.cur and not is_zero(n):
                     return Outcome(push=PinDetail(self.core, self.fonts, self.svc, n))
             return Outcome(toast=(f"GPIO{self.cur}", KO_ZH(v.lang, "등록한 핀이 아니에요", "不是登记的引脚")))
         return None
@@ -527,13 +546,13 @@ class DashboardApp(GpioScreen):
         hub = self.hub
         lcd = getattr(hub, "lcd", None)
         locked = locked_pins(lcd) if lcd is not None else {}
-        names = {hub.gpio.spec(n).pin: n for n in hub.gpio.names} if hub else {}
+        names = {hub.gpio.spec(n).pin: n for n in hub.gpio.names if not is_zero(n)} if hub else {}
         table = hub.poller.snapshot() if hub else {}
         changed = hub.poller.changed_at if hub else {}
         now = hub.clock() if hub else 0.0
         outs = sum(1 for n in names.values() if hub.gpio.spec(n).is_output and hub.gpio.is_on(n))
         ins = sum(1 for n in names.values() if not hub.gpio.spec(n).is_output)
-        ext = sum(1 for e in hub.log.recent if e.source == "external") if hub else 0
+        ext = sum(1 for e in hub.log.recent if e.source == "external" and not is_zero(e.name)) if hub else 0
         _text(self.core, self.fonts, fb, KO_ZH(v.lang, f"켜짐 {outs} · 입력 {ins} · 잠김 {len(locked)} · 바깥 {ext}",
                                                f"开 {outs} · 输入 {ins} · 锁 {len(locked)} · 外部 {ext}"),
               W // 2, 15, small, t.dim, "center")
@@ -748,7 +767,6 @@ class ScenesApp(GpioScreen):
         self.list.tick(dt)
 
     def render(self, fb, v):
-        t = v.theme
         ui, small = _faces(v.lang)
         if self.hub is None:
             self.no_gpio(fb, v)

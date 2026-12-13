@@ -11,7 +11,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 KEYS = ("left", "right", "up", "down", "enter")
 
@@ -109,6 +109,8 @@ class Nav:
             return NavResult(move=self.goto_fav(n))
         if base in ("zero", "del"):
             return NavResult(to_screen=base) if base in uses else NavResult(handled=False)
+        if base in ("char", "bksp"):                 # 글자 입력 칸만 받는다
+            return NavResult(to_screen=cmd) if "text" in uses else NavResult(handled=False)
         if base == "home":
             return NavResult(move=self.home())
         if base == "menu":

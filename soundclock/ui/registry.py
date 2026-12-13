@@ -18,6 +18,8 @@ class Services:
     listen: object = None        # sound.listen.SoundCommands
     cfg: object = None           # config.Config (음 명령표 등)
     clocks: object = None        # clocks.ClockEngine (알람·타이머·스톱워치·뽀모도로)
+    zero: object = None          # zero.link.ZeroLink (4단계)
+    net: object = None           # net.monitor.NetMonitor (4단계)
 
 
 class Registry:
@@ -25,13 +27,17 @@ class Registry:
         from .clock_apps import FACTORIES as CLOCK
         from .edit_apps import FACTORIES as EDIT
         from .gpio_apps import FACTORIES
+        from .net_apps import FACTORIES as NET
         from .sound_apps import FACTORIES as SOUND
+        from .zero_apps import FACTORIES as ZERO
         self.core, self.fonts = core, fonts
         self.svc = svc or Services()
         self.factories = dict(FACTORIES)
         self.factories.update(EDIT)
         self.factories.update(SOUND)
         self.factories.update(CLOCK)
+        self.factories.update(ZERO)
+        self.factories.update(NET)
         self._cache: dict[str, Screen] = {}
 
     def is_classic(self, entry) -> bool:

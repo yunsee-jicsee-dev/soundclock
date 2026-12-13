@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 from .gpio.actions import Action, parse_action
@@ -32,7 +32,11 @@ LONG_S = 1.0
 
 # 연결에서 생긴 핀 사건의 출처
 SOURCE_OF = {"note": "note", "melody": "melody", "clap": "clap", "knock": "knock", "morse": "morse",
-             "pin": "button", "time": "schedule", "alarm": "alarm", "zero": "zero"}
+             "pin": "button", "time": "schedule", "alarm": "alarm", "zero": "zero",
+             "usb": "net", "lan": "net", "wifi": "net", "net": "net"}
+# 연결·네트워크 사건 (4단계): 종류 → 될 수 있는 말
+LINK_EVENTS = {"zero": ("online", "offline"), "usb": ("added", "removed"), "lan": ("up", "down"),
+               "wifi": ("up", "down"), "net": ("online", "offline")}
 
 _NAME_RE = re.compile(r"^(zero\.)?[a-z][a-z0-9_]{0,15}$")
 _WORD_RE = re.compile(r"^[A-Z0-9]{1,16}$")
@@ -115,10 +119,11 @@ def parse_when(text) -> When:
         if not _WORD_RE.match(w):
             raise ValueError("morse: 뒤에는 영문·숫자 16자까지 써요")
         return When("morse", w)
-    if kind == "zero":
-        if arg not in ("online", "offline"):
-            raise ValueError("zero: 뒤에는 online이나 offline을 써요")
-        return When("zero", arg)
+    if kind in LINK_EVENTS:
+        if arg not in LINK_EVENTS[kind]:
+            a, b = LINK_EVENTS[kind]
+            raise ValueError(f"{kind}: 뒤에는 {a}이나 {b}를 써요")
+        return When(kind, arg)
     if kind == "pin":
         parts = arg.split(":")
         if len(parts) < 2 or not _NAME_RE.match(parts[0]):
@@ -406,6 +411,18 @@ _KO = {"press": "누름", "release": "뗌", "long": "길게", "on_for": "켜져"
 _ZH = {"press": "按下", "release": "松开", "long": "长按", "on_for": "开着", "off_for": "关着",
        "alarm": "闹钟", "timer": "计时结束", "hour": "整点", "start": "启动时",
        "online": "已连接", "offline": "断开"}
+LINK_TEXT = {
+    "ko": {"zero": {"online": "제로 연결됨", "offline": "제로 끊김"},
+           "usb": {"added": "USB 꽂힘", "removed": "USB 뽑힘"},
+           "lan": {"up": "랜선 연결됨", "down": "랜선 빠짐"},
+           "wifi": {"up": "Wi-Fi 연결됨", "down": "Wi-Fi 끊김"},
+           "net": {"online": "인터넷 연결됨", "offline": "인터넷 끊김"}},
+    "zh": {"zero": {"online": "Zero 已连接", "offline": "Zero 断开"},
+           "usb": {"added": "USB 插入", "removed": "USB 拔出"},
+           "lan": {"up": "网线已连接", "down": "网线断开"},
+           "wifi": {"up": "Wi-Fi 已连接", "down": "Wi-Fi 断开"},
+           "net": {"online": "网络已连通", "offline": "网络断开"}},
+}
 SOLFEGE = {"ko": dict(zip(NOTE_NATURALS, ("도", "레", "미", "파", "솔", "라", "시"))),
            "zh": dict(zip(NOTE_NATURALS, ("Do", "Re", "Mi", "Fa", "Sol", "La", "Si")))}
 
@@ -440,8 +457,8 @@ def when_text(w: When, lang: str, pin_title: Callable[[str], str] = lambda n: n)
         return f"暗号 {w.arg}" if zh else f"비밀 박자 {w.arg}"
     if k == "morse":
         return ("摩尔斯 " if zh else "모스 ") + w.arg
-    if k == "zero":
-        return "Zero " + d[w.arg] if zh else "제로 " + d[w.arg]
+    if k in LINK_EVENTS:
+        return LINK_TEXT["zh" if zh else "ko"][k][w.arg]
     if k == "pin":
         t = pin_title(w.pin)
         if w.event in PIN_HOLDS:

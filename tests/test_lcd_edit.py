@@ -7,7 +7,6 @@ from soundclock.config import Config, State, load_state
 from soundclock.gpio.actions import ActionRunner
 from soundclock.gpio.backend import FakeBackend
 from soundclock.gpio.hub import GpioHub
-from soundclock.gpio.manager import PinEvent
 from soundclock.notecmd import Trigger
 from soundclock.render.core import load_core
 from soundclock.render.text import FontBank

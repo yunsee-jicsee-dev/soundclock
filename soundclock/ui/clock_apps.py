@@ -366,8 +366,8 @@ class TimerApp(ClockScreen):
                 return Outcome(pop=True)
             return None
         total = int(c.timer.total)
-        if base.startswith("page") and base[4:].isdigit():
-            n = int(base[4:])
+        if base.startswith("page") and base[4:].isdigit():      # 숫자 키 1~9 = page0~page8
+            n = int(base[4:]) + 1
             if 1 <= n <= 9:
                 c.timer_set(TIMER_PRESETS[n - 1] * 60)
             return None

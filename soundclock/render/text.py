@@ -24,6 +24,7 @@ class FontBank:
         self._fonts: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
         self._masks: dict[tuple, np.ndarray] = {}
         self._memo: dict = {}
+        self._fits: dict = {}
 
     def font(self, face: str, size: int) -> ImageFont.FreeTypeFont:
         key = (face, size)
@@ -56,6 +57,35 @@ class FontBank:
     def measure(self, text: str, face: str, size: int) -> tuple[int, int]:
         m = self.mask(text, face, size)
         return m.shape[1], m.shape[0]
+
+    def width(self, text: str, face: str, size: int) -> int:
+        """그리지 않고 너비만 (마스크 캐시를 늘리지 않는다)."""
+        return int(math.ceil(self.font(face, size).getlength(text)))
+
+    def fit(self, text: str, face: str, size: int, width: int, ell: str = "…") -> str:
+        """width 픽셀에 들어가게 자른다. 넘치면 끝을 …로 (목록 줄의 글자가 겹치지 않게)."""
+        key = (text, face, size, width)
+        hit = self._fits.get(key)
+        if hit is not None:
+            return hit
+        font = self.font(face, size)
+        if font.getlength(text) <= width:
+            out = text
+        elif width <= font.getlength(ell):
+            out = ""
+        else:
+            lo, hi = 0, len(text)
+            while lo < hi:                      # 들어가는 가장 긴 앞부분
+                mid = (lo + hi + 1) // 2
+                if font.getlength(text[:mid].rstrip() + ell) <= width:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            out = text[:lo].rstrip() + ell
+        if len(self._fits) > 4000:
+            self._fits.clear()
+        self._fits[key] = out
+        return out
 
     def ink_span(self, text: str, face: str, size: int) -> tuple[int, int]:
         """마스크(여백 없는 것) 안에서 글자 잉크가 차지하는 줄 범위 [top, bottom)."""

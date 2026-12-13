@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-CLI_COMMANDS = ("gpio", "do", "status")
+CLI_COMMANDS = ("gpio", "do", "status", "zero")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -131,12 +131,31 @@ def _open_keyboard(cfg, vk, on_command):
         return None
 
 
-def _open_gpio(cfg, state, no_gpio: bool, holder):
+def _open_zero(state):
+    """짝 맺은 제로와의 연결 (짝이 없으면 아무것도 안 하고 기다린다)."""
+    try:
+        from .zero import PairStore, ZeroLink
+        return ZeroLink(PairStore(), enabled=state.zero_on, off_mode=state.zero_off_mode)
+    except Exception as e:
+        log.warning("제로 연결을 준비하지 못했어요: %s", e)
+        return None
+
+
+def _open_net():
+    try:
+        from .net.monitor import NetMonitor
+        return NetMonitor()
+    except Exception as e:
+        log.warning("네트워크 감시를 준비하지 못했어요: %s", e)
+        return None
+
+
+def _open_gpio(cfg, state, no_gpio: bool, holder, zero=None):
     """GPIO 묶음. 무엇이 잘못돼도 프로그램은 계속 돈다 (가짜 백엔드 또는 None)."""
     import time as _time
     try:
         from .gpio.hub import GpioHub
-        hub = GpioHub(cfg, state, no_gpio=no_gpio,
+        hub = GpioHub(cfg, state, no_gpio=no_gpio, zero=zero,
                       ui=lambda c: holder["app"].handle_lcd_command(c, _time.monotonic()) if "app" in holder else None,
                       notify=lambda t, b: holder["app"].on_gpio_notice(t, b) if "app" in holder else None)
         for w in hub.warnings:
@@ -175,9 +194,11 @@ def run_app(args, cfg, core) -> int:
     audio = AudioSource(RingBuffer(48000 * 2), get_mode=lambda: (state.source, cfg.audio.mic_match))
     holder = {}
     keyboard = _open_keyboard(cfg, vk, lambda cmd: holder["app"].on_key_command(cmd))
-    hub = _open_gpio(cfg, state, args.no_gpio, holder)
+    zero = _open_zero(state)
+    net = _open_net()
+    hub = _open_gpio(cfg, state, args.no_gpio, holder, zero)
     app = App(cfg, state, state_path, display=display, audio=audio, keyboard=keyboard, vk=vk, notifier=notifier,
-              core=core, fonts=FontBank(FONTS_DIR), hub=hub)
+              core=core, fonts=FontBank(FONTS_DIR), hub=hub, zero=zero, net=net)
     holder["app"] = app
     app.start()
     ctl_server = _open_ctl(app)

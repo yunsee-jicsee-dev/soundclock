@@ -302,7 +302,7 @@ def test_timer_app_presets_and_start(tmp_path):
     r = Rig(tmp_path)
     r.press("open:timer")
     r.render()
-    r.press("page4")                                     # 10분
+    r.press("page3")                                     # 숫자 4 = 10분
     assert r.app.clocks.timer.total == 600
     r.press("right", "up", "up")                         # 초 +2
     assert r.app.clocks.timer.total == 602

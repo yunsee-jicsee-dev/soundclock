@@ -1,4 +1,4 @@
-"""앱 목록 (순수 데이터): 메뉴 10묶음, 앱 71개의 id·묶음·아이콘·이름(한국어/중국어)·만드는 단계.
+"""앱 목록 (순수 데이터): 메뉴 11묶음, 앱 79개의 id·묶음·아이콘·이름(한국어/중국어)·만드는 단계.
 
 화면 코드(apps/registry.py)와 설정 검사(config.py)가 같이 쓴다. 여기에는 무거운 import가 없다.
 """
@@ -6,13 +6,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-CATEGORIES = ("clock", "sound", "commands", "gpio", "stats", "zero", "tools", "system", "log", "settings")
+CATEGORIES = ("clock", "sound", "commands", "gpio", "stats", "zero", "connect", "tools", "system", "log",
+              "settings")
 
 CATEGORY_TITLES = {
     "ko": {"clock": "시계", "sound": "소리", "commands": "소리 명령", "gpio": "GPIO", "stats": "핀 통계",
-           "zero": "제로", "tools": "도구", "system": "시스템", "log": "기록", "settings": "설정"},
+           "zero": "제로", "connect": "연결", "tools": "도구", "system": "시스템", "log": "기록", "settings": "설정"},
     "zh": {"clock": "时钟", "sound": "声音", "commands": "声音命令", "gpio": "GPIO", "stats": "引脚统计",
-           "zero": "Zero", "tools": "工具", "system": "系统", "log": "记录", "settings": "设置"},
+           "zero": "Zero", "connect": "连接", "tools": "工具", "system": "系统", "log": "记录", "settings": "设置"},
 }
 
 
@@ -77,12 +78,20 @@ APPS: tuple[AppId, ...] = (
     AppId("week", "stats", "week", "7일 통계", "7 天统计", 1),
     AppId("ranking", "stats", "rank", "활동 순위", "活跃排行", 1),
     AppId("pinlog", "stats", "list", "핀 기록", "引脚记录", 1),
-    # 제로 5
+    # 제로 7
+    AppId("zconnect", "zero", "key", "제로 연결", "连接 Zero", 4),
     AppId("zstatus", "zero", "zero", "제로 상태", "Zero 状态", 4),
     AppId("zpins", "zero", "pin", "제로 핀", "Zero 引脚", 4),
     AppId("zpinmap", "zero", "header", "제로 핀맵", "Zero 引脚图", 4),
     AppId("zsensors", "zero", "thermo", "제로 센서", "Zero 传感器", 4),
+    AppId("znet", "zero", "net", "제로 네트워크", "Zero 网络", 4),
     AppId("zpower", "zero", "power", "제로 전원", "Zero 电源", 4),
+    # 연결 5
+    AppId("network", "connect", "nodes", "네트워크", "网络", 4),
+    AppId("wifi", "connect", "wifi", "Wi-Fi", "Wi-Fi", 4),
+    AppId("lan", "connect", "lan", "랜선", "网线", 4),
+    AppId("usb", "connect", "usb", "USB 장치", "USB 设备", 4),
+    AppId("bluetooth", "connect", "bt", "블루투스", "蓝牙", 4),
     # 도구 10
     AppId("metronome", "tools", "metronome", "메트로놈", "节拍器", 5),
     AppId("media", "tools", "media", "미디어", "媒体", 5),
@@ -94,10 +103,9 @@ APPS: tuple[AppId, ...] = (
     AppId("life", "tools", "life", "생명 게임", "生命游戏", 5),
     AppId("saver", "tools", "star", "화면 보호기", "屏幕保护", 5),
     AppId("lcdtest", "tools", "test", "LCD 테스트", "LCD 测试", 5),
-    # 시스템 6
+    # 시스템 5
     AppId("sysinfo", "system", "info", "시스템 정보", "系统信息", 5),
     AppId("cpugraph", "system", "graph", "CPU 그래프", "CPU 曲线", 5),
-    AppId("network", "system", "net", "네트워크", "网络", 5),
     AppId("power", "system", "volt", "전원 상태", "电源状态", 5),
     AppId("procs", "system", "list", "프로세스", "进程", 5),
     AppId("powermenu", "system", "power", "전원 메뉴", "电源菜单", 5),
@@ -122,6 +130,15 @@ SPECIAL_TITLES = {
     "sceneedit": ("장면 고치기", "编辑场景"),
     "bindedit": ("연결 고치기", "编辑绑定"),
     "melodylearn": ("멜로디 배우기", "学习旋律"),
+    "confirm": ("확인", "确认"),
+    "textentry": ("글자 넣기", "输入文字"),
+    "codeentry": ("코드 넣기", "输入配对码"),
+    "zfind": ("제로 찾기", "寻找 Zero"),
+    "zhelp": ("제로 도움말", "Zero 帮助"),
+    "zwifi": ("제로 Wi-Fi", "Zero Wi-Fi"),
+    "wifiap": ("Wi-Fi", "Wi-Fi"),
+    "usbdev": ("USB 장치", "USB 设备"),
+    "lanif": ("랜선", "网线"),
 }
 
 APP_IDS = tuple(a.app_id for a in APPS)

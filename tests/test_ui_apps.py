@@ -262,7 +262,15 @@ def test_socket_is_private_and_bad_json_gets_error(tmp_path):
         srv.stop()
 
 
-def test_gallery_renders_all_screens(tmp_path):
+@pytest.mark.parametrize("lang", ["ko", "zh"])
+def test_gallery_renders_all_screens(tmp_path, caplog, lang):
+    """모든 화면(4단계 제로·연결 묶음 포함)이 오류 없이 그려진다. 화면 오류는 기록만 되므로 기록을 본다."""
+    import logging
     from soundclock.gallery import render_gallery
-    paths = render_gallery(tmp_path / "g", load_core("numpy"), FONTS)
-    assert len(paths) > 30 and (tmp_path / "g" / "sheet.png").exists()
+    caplog.set_level(logging.ERROR, logger="soundclock")
+    paths = render_gallery(tmp_path / "g", load_core("numpy"), FONTS, lang)
+    assert len(paths) > 100 and (tmp_path / "g" / "sheet.png").exists()
+    names = {p.name.split("_", 1)[1] for p in paths if "_" in p.name}
+    assert {"app_zconnect.png", "zpair_code.png", "app_wifi.png", "usbdev_storage.png"} <= names
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not errors, errors

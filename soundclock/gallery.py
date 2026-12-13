@@ -26,6 +26,8 @@ from .sound.out import SoundOut
 from .clocks import ClockEngine, Ring
 from .ui.registry import Services
 from .ui.sound_apps import MelodyLearn, MorseSend
+from .demo import DemoZero, demo_net
+from .zero.store import PairStore
 
 # LCD에서 만든 것처럼 상태 파일에 넣는다 (config.toml 없이)
 DEMO_PINS = [
@@ -50,6 +52,8 @@ DEMO_BINDS = [{"when": "note:C", "do": "gpio:lamp:toggle", "cooldown": 1.0, "ena
               {"when": "melody:G E C", "do": "gpio:lamp:off", "cooldown": 1.0, "enabled": True},
               {"when": "knock:1", "do": "gpio:relay:toggle", "cooldown": 1.0, "enabled": True},
               {"when": "morse:SOS", "do": "notify:SOS!", "cooldown": 1.0, "enabled": True}]
+DEMO_ZERO_PINS = [{"name": "porch", "kind": "lamp", "pin": 6, "mode": "out", "label": "현관등"},
+                  {"name": "gate", "kind": "door", "pin": 26, "mode": "in", "label": "대문"}]
 
 
 def _pinctrl_text(levels: dict[int, bool]) -> str:
@@ -70,17 +74,19 @@ class _Clock:
         self.wall += s
 
 
-def demo_hub(clk: _Clock, state: State, tmp: Path) -> GpioHub:
+def demo_hub(clk: _Clock, state: State, tmp: Path, zero=None) -> GpioHub:
     state.gpio_pins = [dict(d) for d in DEMO_PINS]
     state.gpio_scenes = [dict(d) for d in DEMO_SCENES]
     state.gpio_fan = {"pin": "fan", "on_c": 60.0, "off_c": 50.0}
     state.binds = [dict(d) for d in DEMO_BINDS]
+    if zero is not None:
+        state.zero_pins = [dict(d) for d in DEMO_ZERO_PINS]
     cfg = Config(lcd=LcdConfig())
     be = FakeBackend()
     levels = {}
     hub = GpioHub(cfg, state, backend=be, stats_path=tmp / "pinstats.json", log_dir=tmp / "pinlog",
                   clock=lambda: clk.mono, wall=lambda: clk.wall, read_temp=lambda: 63.5,
-                  pinctrl_runner=lambda: (parse_pinctrl(_pinctrl_text(levels)), ""))
+                  pinctrl_runner=lambda: (parse_pinctrl(_pinctrl_text(levels)), ""), zero=zero)
     hub.stats.load(Path("/nonexistent"))
     # 하루를 흉내: 07시부터 지금까지
     g = hub.gpio
@@ -131,8 +137,11 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
         ScheduleItem(7, 30, [True] * 5 + [False] * 2, "lamp", "on", True).to_dict(),
         ScheduleItem(23, 0, [True] * 7, "scene:sleep", "scene", True).to_dict(),
         ScheduleItem(18, 0, [False] * 5 + [True] * 2, "led", "50%", False).to_dict()])
-    hub = demo_hub(clk, state, out / ".tmp")
-    hub.backend_drive = lambda pin: hub.gpio.backend.drive(pin, True)
+    zero = DemoZero(PairStore(out / ".tmp" / "zero.json"), clock=lambda: clk.mono, wall=lambda: clk.wall)
+    net = demo_net(clock=lambda: clk.mono, wall=lambda: clk.wall)
+    hub = demo_hub(clk, state, out / ".tmp", zero=zero)
+    be = hub.gpio.backend
+    hub.backend_drive = lambda pin: (be.local if hasattr(be, "local") else be).drive(pin, True)
     state.knocks = [{"n": 5, "ratios": [0.2, 0.2, 0.2, 0.4]}, {"n": 4, "ratios": [0.4, 0.1, 0.5]}, None]
     listen = SoundCommands(state, fire=hub.binds.fire)
     speaker = SoundOut(spawn=lambda: None, clock=lambda: clk.mono)
@@ -141,7 +150,7 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
                     {"hh": 14, "mm": 20, "days": [False] * 7, "on": False, "sunrise": False}]
     state.sunrise_pin = "led"
     clocks = ClockEngine(state)
-    svc = Services(hub=hub, speaker=speaker, listen=listen, cfg=Config(), clocks=clocks)
+    svc = Services(hub=hub, speaker=speaker, listen=listen, cfg=Config(), clocks=clocks, zero=zero, net=net)
     ui = UiConfig()
     s = ScreenController(core, fonts, state, ui, svc=svc)
     paths: list[Path] = []
@@ -278,6 +287,7 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     shot("ring_timer")
     s.ring = None
     clk.wall = wall_keep
+    _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot)
     s.navigator.stack[:] = ["menu", "cat:sound", ComingSoon(core, fonts, svc, "tuner")]
     shot("coming_soon")
     s.navigator.stack[:] = []
@@ -287,3 +297,106 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     paths.append(out / "sheet.png")
     hub.close()
     return paths
+
+
+def _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot) -> None:
+    """4단계: 제로 묶음 7개 + 연결 묶음 5개 + 찾기·코드·글자 입력·확인 창·자세히 화면."""
+    from .net.jobs import Job
+    from .ui.edit_apps import PinEdit
+    from .ui.net_apps import IfaceScreen, NetHistoryScreen, UsbDevScreen
+    from .ui.widgets import ConfirmScreen, JobHolder, TextEntry
+    from .ui.zero_apps import POWER_BODY, PairCodeEntry, ZFindScreen, ZHelpScreen, ZWifiScreen
+    zh = lang == "zh"
+    zero, net = svc.zero, svc.net
+
+    def view():
+        return s._ctx_view(clk.mono)
+
+    def settle(scr) -> None:
+        """화면의 백그라운드 일이 끝나고 결과가 그려질 때까지 (진짜 스레드라 잠깐 기다린다)."""
+        from datetime import datetime as _dt
+        for _ in range(6):
+            s.frame(clk.mono, _dt.fromtimestamp(clk.wall), None, 0.0, False)
+            holders = [h for h in vars(scr).values() if isinstance(h, JobHolder) and h.job is not None]
+            if not holders:
+                return
+            for h in holders:
+                h.job.wait(3.0)
+            clk.step(0.05)
+
+    def show(stack: list, name: str, settle_s: float = 1.2):
+        s.navigator.stack[:] = stack
+        top = s.registry.get(s.navigator.top)
+        if top is not None:
+            top.on_show(view())
+            settle(top)
+        shot(name, settle_s)
+        return top
+
+    def busy(holder: JobHolder, label: str) -> None:
+        """끝나지 않는 일 (돌아가는 표시를 찍으려고)."""
+        holder.job = Job(lambda: (True, None), start=False)
+        holder.label = label
+
+    for app_id in ("zconnect", "zstatus", "zpins", "zpinmap", "zsensors", "znet", "zpower"):
+        show(["menu", "cat:zero", app_id], f"app_{app_id}")
+    st = s.registry.get("zstatus")
+    st.page = 1
+    s.navigator.stack[:] = ["menu", "cat:zero", "zstatus"]
+    shot("zstatus_temps")
+    st.page = 0
+    # 찾기: 찾는 중 → 찾음 → 코드
+    find = ZFindScreen(core, fonts, svc)
+    busy(find.jobs, "찾는 중…" if not zh else "寻找中…")
+    s.navigator.stack[:] = ["menu", "zconnect", find]
+    shot("zfind_searching")
+    find.jobs.job = None
+    show(["menu", "zconnect", find], "zfind")
+    code = PairCodeEntry(core, fonts, svc, zero.demo_found[0], "zero2w", lang)
+    for d in "481":
+        code.key(f"char:{d}", view())
+    show(["menu", "zconnect", find, code], "zpair_code")
+    show(["menu", "zconnect", ZHelpScreen(core, fonts, svc, 1)], "zhelp_install")
+    show(["menu", "zconnect", ZHelpScreen(core, fonts, svc, 4)], "zhelp_internet")
+    # 제로 Wi-Fi 바꾸기 → 비밀번호
+    zw = show(["menu", "znet", ZWifiScreen(core, fonts, svc)], "zwifi")
+    pw = TextEntry(core, fonts, svc, "Office-5G", lambda t, v: None, secret=True, min_len=8, max_len=63,
+                   note="제로 Wi-Fi 비밀번호" if not zh else "Zero Wi-Fi 密码")
+    for ch in "sunny2026":
+        pw.key(f"char:{ch}", view())
+    pw.key("left", view())
+    s.navigator.stack[:] = ["menu", "znet", zw, pw]
+    shot("textentry_secret", settle=0.3)
+    busy(zw.jobs, "연결하는 중…" if not zh else "连接中…")
+    s.navigator.stack[:] = ["menu", "znet", zw]
+    shot("zwifi_connecting")
+    zw.jobs.job = None
+    title = "제로 끄기" if not zh else "关闭 Zero"
+    show(["menu", "zpower", ConfirmScreen(core, fonts, svc, title, POWER_BODY["poweroff"][1 if zh else 0],
+                                          lambda v: None, yes="하기" if not zh else "执行", danger=True)],
+         "confirm_danger")
+    # 새 제로 핀 (기기 칸)
+    show(["menu", "zpins", PinEdit(core, fonts, svc, None, lang, dev="zero")], "pinedit_zero")
+    # 연결 묶음
+    for app_id in ("network", "wifi", "lan", "usb", "bluetooth"):
+        show(["menu", "cat:connect", app_id], f"app_{app_id}")
+    show(["menu", "network", NetHistoryScreen(core, fonts, svc)], "net_history")
+    show(["menu", "lan", IfaceScreen(core, fonts, svc, "eth0")], "iface_eth0")
+    show(["menu", "network", IfaceScreen(core, fonts, svc, "usb0")], "iface_usb0")
+    show(["menu", "usb", UsbDevScreen(core, fonts, svc, "1-1.3")], "usbdev_storage")
+    show(["menu", "usb", UsbDevScreen(core, fonts, svc, "1-1.4")], "usbdev_zero")
+    # 인터넷 길을 제로 USB가 가져갔을 때
+    keep_routes = list(net.routes)
+    net.routes.insert(0, {"dev": "usb0", "gateway": "10.12.194.1", "metric": 50})
+    net.hijack = {"dev": "usb0", "via": "10.12.194.1", "other": "eth0", "zero": True}
+    show(["menu", "network"], "network_hijack")
+    show(["menu", "zconnect"], "zconnect_hijack")
+    net.routes[:] = keep_routes
+    net.hijack = None
+    # 제로가 끊겼을 때
+    zero.set_online(False)
+    zero.since = clk.mono - 95
+    show(["menu", "zstatus"], "zstatus_offline")
+    show(["menu", "zpins"], "zpins_offline")
+    show(["menu", "zsensors"], "zsensors_offline")
+    zero.set_online(True)

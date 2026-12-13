@@ -30,7 +30,7 @@ class GpioHub:
                  stats_path: Path | None = None, log_dir: Path | None = None,
                  ui: Callable[[str], None] | None = None,
                  notify: Callable[[str, str], None] | None = None,
-                 clock=time.monotonic, wall=time.time, pinctrl_runner=None, read_temp=None):
+                 clock=time.monotonic, wall=time.time, pinctrl_runner=None, read_temp=None, zero=None):
         self.base = cfg.gpio                     # config.toml의 GPIO 설정
         self.lcd = cfg.lcd                       # 잠긴 핀 계산 (핀맵·대시보드·LCD 편집기)
         self.warnings: list[str] = []
@@ -43,6 +43,11 @@ class GpioHub:
         self.listeners: list[Callable] = []
         if backend is None:
             backend = FakeBackend(error="--no-gpio") if no_gpio else make_backend(gcfg.enabled)
+        self.zero = zero                          # zero.link.ZeroLink (없으면 None)
+        if zero is not None:
+            from ..zero.backend import RoutingBackend, ZeroBackend
+            backend = RoutingBackend(backend, ZeroBackend(zero))
+        self.triggers: deque = deque()            # 다른 스레드에서 온 연결 사건 ("zero:online", "usb:added" …)
         self.stats = PinStats({p.name: p.mode for p in gcfg.pins})
         self.stats_path = Path(stats_path) if stats_path else default_stats_path()
         self.stats.load(self.stats_path)
@@ -51,6 +56,8 @@ class GpioHub:
         self.gpio = GpioManager(gcfg, backend, clock=clock, wall=wall, on_event=self.events.append,
                                 on_button=lambda cmd: (ui or (lambda c: None))(f"button:{cmd}"),
                                 on_notice=self._notice)
+        if zero is not None:
+            zero.on_remote = lambda name, level, angle: self.gpio.remote_state(name, level, angle)
         self.poller = PinctrlPoller(self.gpio, **({"runner": pinctrl_runner} if pinctrl_runner else {}),
                                     clock=clock, wall=wall)
         self.fan = FanService(self.gpio, gcfg.fan, state.fan_mode,
@@ -120,9 +127,15 @@ class GpioHub:
                 del self._seqs[pin]
 
     def is_lcd_pin(self, name: str) -> bool:
-        """LCD에서 만든 핀인지 (고칠 수 있는지)."""
+        """LCD에서 만든 핀인지 (고칠 수 있는지). 제로 핀은 모두 LCD에서 만든다."""
+        if name.startswith("zero."):
+            return any(isinstance(d, dict) and d.get("name") == name[5:] for d in self.state.zero_pins)
         return any(isinstance(d, dict) and d.get("name") == name for d in self.state.gpio_pins) \
             and self.cfg.editable(f"pin:{name}")
+
+    def trigger(self, key: str) -> None:
+        """연결 사건을 서비스 스레드로 ("zero:online", "usb:added", "wifi:down" …)."""
+        self.triggers.append(key)
 
     def is_lcd_scene(self, name: str) -> bool:
         return any(isinstance(d, dict) and d.get("name") == name for d in self.state.gpio_scenes) \
@@ -166,6 +179,8 @@ class GpioHub:
         now = self.clock() if now is None else now
         wall = self.wall() if wall is None else wall
         with self._lock:
+            while self.triggers:
+                self.binds.fire(self.triggers.popleft(), now)
             self.gpio.tick(now)
             self.scenes.tick(now)
             self.fan.tick(now)

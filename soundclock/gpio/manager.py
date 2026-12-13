@@ -21,7 +21,7 @@ REPEAT_EVERY_S = 0.15
 BUTTON_CMDS = {"up": "up", "down": "down", "left": "left", "right": "right", "ok": "enter", "back": "back"}
 
 SOURCES = ("lcd", "note", "melody", "clap", "knock", "morse", "button", "schedule", "scene",
-           "terminal", "follow", "fan", "blink", "alarm", "auto_off", "zero", "external",
+           "terminal", "follow", "fan", "blink", "alarm", "auto_off", "zero", "external", "net",
            "start", "end")
 
 
@@ -218,7 +218,20 @@ class GpioManager:
             return p.last_source, p.last_wall
 
     def pin_error(self, name: str) -> str:
-        return self.pins[name].error
+        p = self.pins[name]
+        return p.error or getattr(p.dev, "remote_error", "")
+
+    def is_remote(self, name: str) -> bool:
+        """제로 핀인지 (장치가 다른 기기에 있다)."""
+        p = self.pins.get(name)
+        return p is not None and bool(getattr(p.dev, "remote", False))
+
+    def remote_online(self, name: str) -> bool:
+        """제로 핀이면 지금 제로와 붙어 있는지 (Pi 4 핀은 늘 True)."""
+        p = self.pins.get(name)
+        if p is None or not getattr(p.dev, "remote", False):
+            return True
+        return bool(p.dev.online)
 
     def pulse_info(self, name: str) -> tuple[float, float, int]:
         """count 핀: (지금 Hz — 1초 창, 1분 평균 Hz, 처음부터 합계)."""
@@ -343,6 +356,32 @@ class GpioManager:
                           on_before=old_on, on_after=p.on, duty=p.level)
         self._emit([ev])
 
+    def remote_state(self, name: str, level: float, angle=None, source: str = "zero",
+                     now: float | None = None) -> None:
+        """다른 기기(제로)의 실제 출력 값을 받아들인다 (장치에는 쓰지 않음)."""
+        p = self.pins.get(name)
+        if p is None or not p.spec.is_output:
+            return
+        now = self.clock() if now is None else now
+        with self._lock:
+            old_text, old_on = p.text(), p.on
+            if p.spec.mode == "servo":
+                p.angle = angle
+            else:
+                p.level = max(0.0, min(1.0, float(level)))
+                if p.level > 0:
+                    p.last_on_level = p.level
+            if (p.text(), p.on) == (old_text, old_on):
+                return
+            if p.on != old_on:
+                p.since = now
+                p.warned = False
+            p.last_source = source
+            p.last_wall = self.wall()
+            ev = PinEvent(name, old_text, p.text(), source, now, p.last_wall,
+                          on_before=old_on, on_after=p.on, duty=self._duty(p))
+        self._emit([ev])
+
     # ── 입력 ──
     def _edge_cb(self, name: str):
         def cb(active: bool) -> None:
@@ -375,11 +414,12 @@ class GpioManager:
                 if p is None or (p.level > 0) == active:
                     continue
                 old_text, old_on = p.text(), p.on
+                src = "zero" if getattr(p.dev, "remote", False) else "button"
                 p.level = 1.0 if active else 0.0
                 p.since = t
-                p.last_source = "button"
+                p.last_source = src
                 p.last_wall = w
-                events.append(PinEvent(name, old_text, p.text(), "button", t, w,
+                events.append(PinEvent(name, old_text, p.text(), src, t, w,
                                        on_before=old_on, on_after=p.on, duty=p.level))
         self._tick_buttons(now)
         with self._lock:
@@ -398,7 +438,8 @@ class GpioManager:
                     n, p.sec_pending = p.sec_pending, 0
                     p.sec_counts.append(n)
                     if n:
-                        events.append(PinEvent(p.spec.name, "", str(n), "button", now, self.wall(),
+                        src = "zero" if getattr(p.dev, "remote", False) else "button"
+                        events.append(PinEvent(p.spec.name, "", str(n), src, now, self.wall(),
                                                kind="pulse", count=n))
                 if p.spec.is_output and p.on and p.spec.mode != "servo":
                     on_for = now - p.since
@@ -461,8 +502,8 @@ class GpioManager:
         events: list[PinEvent] = []
         with self._lock:
             for p in self.pins.values():
-                if p.dev is None:
-                    continue
+                if p.dev is None or getattr(p.dev, "remote", False):
+                    continue                    # 제로 핀은 제로의 "끊기면" 설정을 따른다
                 if p.spec.is_output and p.on:
                     try:
                         if p.spec.mode == "servo":

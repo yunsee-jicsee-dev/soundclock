@@ -6,19 +6,25 @@ config.toml에서 온 항목은 보기만 한다.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .. import appids
-from ..binds import (MAX_LCD_BINDS, NOTE_NATURALS, Bind, action_text, days_text, note_text, parse_action,
+from ..binds import (LINK_EVENTS, LINK_TEXT, MAX_LCD_BINDS, NOTE_NATURALS, Bind, action_text, days_text, note_text, parse_action,
                      parse_when, short_secs, when_text)
 from ..gpio.pinmap import BCM_TO_PHYS
-from ..gpio.spec import MODES, _parse_buttons, _parse_fan, _parse_pin, _parse_scene, locked_pins
+from ..gpio.spec import MODES, _parse_buttons, _parse_pin, _parse_scene, locked_pins
 from ..gpio.userdefs import (MAX_USER_PINS, MAX_USER_SCENES, PIN_KINDS, SCENE_KINDS, button_dict, fan_dict,
-                             free_pins, kind_info, kind_title, next_name, numbered_label, scene_title)
+                             free_pins, free_zero_pins, kind_info, kind_title, next_name, numbered_label,
+                             scene_title)
 from ..render.pages import W, _faces, _text
+from ..zero.backend import ZERO_LOCKED, ZERO_PREFIX, is_zero, short_name
 from . import fmt
 from .base import ListView, Outcome, Row, Screen, tr
 from .form import Field, FormScreen, cannot_delete, delete_via
 
 KO_ZH = lambda lang, ko, zh: zh if lang == "zh" else ko   # noqa: E731
+# 새 제로 핀은 다른 일을 겸하지 않는 핀부터 (2·3 I2C, 7~11 SPI, 14·15 UART, 18~21 PCM은 뒤로)
+ZERO_PLAIN_FIRST = (17, 27, 22, 23, 24, 25, 5, 6, 16, 26, 12, 13, 4)
 
 
 def _setting(key, value):
@@ -58,46 +64,87 @@ DEFAULTS = {"active_high": True, "initial": False, "follow": "", "watts": 0.0, "
 
 
 class PinEdit(FormScreen):
-    """새 핀 또는 LCD에서 만든 핀 고치기. Enter 저장, 0 두 번 지우기."""
+    """새 핀 또는 LCD에서 만든 핀 고치기. Enter 저장, 0 두 번 지우기.
+
+    "기기" 칸: Pi 4 핀인지 제로 핀인지 (제로 핀은 이름 앞에 "zero."가 붙고 번호를 따로 센다).
+    이미 있는 핀은 기기를 못 바꾼다 (지우고 새로 만든다).
+    """
     app_id = "pinedit"
 
-    def __init__(self, core, fonts, svc, name: str | None = None, lang: str = "ko"):
+    def __init__(self, core, fonts, svc, name: str | None = None, lang: str = "ko", dev: str = "pi"):
         hub = svc.hub if svc is not None else None
         self.name = name
         self.index = None
         values = dict(DEFAULTS)
-        lst = list(hub.state.gpio_pins) if hub else []
-        if name is not None:
+        zero = is_zero(name) if name is not None else dev == "zero"
+        values["dev"] = "zero" if zero else "pi"
+        if name is not None and hub is not None:
+            lst = list(hub.state.zero_pins if zero else hub.state.gpio_pins)
+            short = short_name(name)
             for i, d in enumerate(lst):
-                if d.get("name") == name:
+                if isinstance(d, dict) and d.get("name") == short:
                     self.index = i
                     values.update(d)
                     break
+        self.hub_ = hub
+        z = getattr(svc, "zero", None) if svc is not None else None
+        # 제로를 안 쓰면 "기기" 칸은 숨긴다 (짝을 맺었거나 제로 핀이 있을 때만)
+        self.show_dev = zero or bool(z is not None and z.paired) or bool(hub is not None and hub.state.zero_pins)
         if self.index is None:                       # 새 핀
-            taken = [p.name for p in hub.cfg.pins] if hub else []
-            free = free_pins(hub.cfg, hub.lcd) if hub else [17]
-            values.update(kind="lamp", name=next_name("lamp", taken), pin=free[0] if free else 17, mode="out")
-            values["label"] = numbered_label(kind_title("lamp", lang), values["name"], "lamp")
+            values.update(self._new_values(values["dev"], "lamp", lang))
         values.setdefault("kind", "pin")
         self.can_delete = self.index is not None
         super().__init__(core, fonts, svc, values)
 
+    @property
+    def zero(self) -> bool:
+        return self.values.get("dev") == "zero"
+
+    def _taken(self, dev: str) -> list[str]:
+        hub = self.hub_
+        if hub is None:
+            return []
+        if dev == "zero":
+            return [short_name(p.name) for p in hub.cfg.pins if is_zero(p.name)]
+        return [p.name for p in hub.cfg.pins if not is_zero(p.name)]
+
+    def _free_for(self, dev: str, keep: int | None = None) -> list[int]:
+        hub = self.hub_
+        if hub is None:
+            return [n for n in range(2, 28) if dev != "zero" or n not in ZERO_LOCKED]
+        if dev == "zero":
+            return free_zero_pins(hub.cfg, keep=keep)
+        return free_pins(hub.cfg, hub.lcd, keep=keep)
+
+    def _new_values(self, dev: str, kind: str, lang: str) -> dict:
+        k = kind_info(kind)
+        name = next_name(k[0], self._taken(dev))
+        free = self._free_for(dev)
+        if dev == "zero":            # 제로는 센서 상자이기도 해서 I2C(2·3)·SPI·UART 핀은 뒤로 미룬다
+            plain = [p for p in ZERO_PLAIN_FIRST if p in free]
+            free = plain + [p for p in free if p not in plain]
+        return {"kind": k[0], "name": name, "pin": free[0] if free else 17, "mode": k[3],
+                "label": numbered_label(kind_title(k[0], lang), name, k[0])}
+
     def title(self, lang):
-        return KO_ZH(lang, "핀 고치기", "编辑引脚") if self.index is not None else KO_ZH(lang, "새 핀", "新引脚")
+        if self.index is not None:
+            return KO_ZH(lang, "제로 핀 고치기", "编辑 Zero 引脚") if self.zero else KO_ZH(lang, "핀 고치기", "编辑引脚")
+        return KO_ZH(lang, "새 제로 핀", "新 Zero 引脚") if self.zero else KO_ZH(lang, "새 핀", "新引脚")
 
     def _free(self) -> list[int]:
-        hub = self.hub
-        if hub is None:
-            return list(range(2, 28))
+        hub = self.hub_
+        dev = self.values.get("dev", "pi")
         keep = self.values.get("pin") if self.index is not None else None
         # 고치는 중인 핀은 자기 번호를 그대로 쓸 수 있다
-        cur = hub.gpio.spec(self.name) if self.name else None
-        return free_pins(hub.cfg, hub.lcd, keep=cur.pin if cur else keep)
+        cur = hub.gpio.spec(self.name) if (hub is not None and self.name) else None
+        return self._free_for(dev, keep=cur.pin if cur else keep)
 
     def fields(self, lang):
         v = self.values
         mode = v.get("mode", "out")
-        fs = [
+        fs = [Field("dev", KO_ZH(lang, "기기", "设备"), [("pi", "Pi 4"), ("zero", KO_ZH(lang, "제로", "Zero"))],
+                    locked=self.index is not None)] if self.show_dev else []
+        fs += [
             Field("kind", KO_ZH(lang, "종류", "类型"), [(k[0], kind_title(k[0], lang)) for k in PIN_KINDS]),
             Field("pin", KO_ZH(lang, "핀", "引脚"), [(n, _pin_text(n)) for n in self._free()]),
             Field("mode", KO_ZH(lang, "모드", "模式"), [(m, fmt.mode_name(m, lang)) for m in MODES]),
@@ -154,11 +201,13 @@ class PinEdit(FormScreen):
 
     def changed(self, key, lang):
         v = self.values
+        if key == "dev" and self.index is None:      # 새 핀: 기기를 바꾸면 이름·번호를 그 기기에서 다시 고른다
+            v.update(self._new_values(v["dev"], v.get("kind", "lamp"), lang))
+            return
         if key == "kind":
             k = kind_info(v["kind"])
             if self.index is None:                   # 새 핀: 이름과 기본 모드도 종류를 따른다
-                taken = [p.name for p in self.hub.cfg.pins] if self.hub else []
-                v["name"] = next_name(k[0], taken)
+                v["name"] = next_name(k[0], self._taken(v.get("dev", "pi")))
                 v["mode"] = k[3]
             v["label"] = numbered_label(kind_title(k[0], lang), v["name"], k[0])
 
@@ -176,28 +225,43 @@ class PinEdit(FormScreen):
         hub = self.hub
         if hub is None:
             return Outcome(toast=(self.title(v.lang), KO_ZH(v.lang, "GPIO가 꺼져 있어요", "GPIO 已关闭")))
-        lst = [dict(x) for x in hub.state.gpio_pins]
+        zero = self.zero
+        key = "zero_pins" if zero else "gpio_pins"
+        lst = [dict(x) for x in getattr(hub.state, key)]
         if self.index is None and len(lst) >= MAX_USER_PINS:
             return Outcome(toast=(self.title(v.lang), KO_ZH(v.lang, f"핀은 {MAX_USER_PINS}개까지예요",
                                                                  f"最多 {MAX_USER_PINS} 个引脚")))
         d = self._dict()
         warns: list[str] = []
-        used = {p.pin: p.name for p in hub.cfg.pins if p.name != d["name"]}
-        used.update({pin: f"버튼 {r}" for r, pin in hub.cfg.buttons.pins().items()})
+        if zero:                                     # 제로 핀은 제로 안에서만 겹치지 않으면 된다
+            full = ZERO_PREFIX + d["name"]
+            used = {p.pin: p.name for p in hub.cfg.pins if is_zero(p.name) and p.name != full}
+            locked = ZERO_LOCKED
+        else:
+            used = {p.pin: p.name for p in hub.cfg.pins if p.name != d["name"] and not is_zero(p.name)}
+            used.update({pin: f"버튼 {r}" for r, pin in hub.cfg.buttons.pins().items()})
+            locked = locked_pins(hub.lcd)
         table = {k: x for k, x in d.items() if k not in ("name", "kind")}
-        if _parse_pin(d["name"], table, locked_pins(hub.lcd), used, warns) is None:
+        if _parse_pin(d["name"], table, locked, used, warns) is None:
             return Outcome(toast=(self.title(v.lang), _first_warning(warns)))
         if self.index is None:
             lst.append(d)
         else:
             lst[self.index] = d
-        return Outcome(pop=True, setting=_setting("gpio_pins", lst),
-                       toast=(KO_ZH(v.lang, "핀 저장", "已保存引脚"), f"{d['label'] or d['name']} · GPIO{d['pin']}"))
+        where = KO_ZH(v.lang, "제로 ", "Zero ") if zero else ""
+        out = Outcome(pop=True, setting=_setting(key, lst),
+                      toast=(KO_ZH(v.lang, "핀 저장", "已保存引脚"), f"{d['label'] or d['name']} · {where}GPIO{d['pin']}"))
+        z = getattr(self.svc, "zero", None)
+        if zero and (z is None or not z.online):
+            out = replace(out, toast=(out.toast[0], out.toast[1] + KO_ZH(v.lang, " · 제로가 붙으면 맞춰요",
+                                                                         " · Zero 连上后同步")))
+        return out
 
     def delete(self, v):
-        lst = [dict(x) for x in self.hub.state.gpio_pins]
+        key = "zero_pins" if self.zero else "gpio_pins"
+        lst = [dict(x) for x in getattr(self.hub.state, key)]
         del lst[self.index]
-        return Outcome(pop=2, setting=_setting("gpio_pins", lst),
+        return Outcome(pop=2, setting=_setting(key, lst),
                        toast=(KO_ZH(v.lang, "핀 지움", "已删除引脚"), self.values.get("label") or self.name))
 
 
@@ -361,7 +425,8 @@ class GpioSettingsApp(FormScreen):
                             locked=locked_b))
             fs.append(Field("long_s", KO_ZH(lang, "길게 누르기", "长按"),
                             [(s, f"{s:g}s") for s in (0.5, 1.0, 1.5, 2.0, 3.0)], locked=locked_b))
-            outs = [(n, hub.gpio.spec(n).title) for n in hub.gpio.names if hub.gpio.spec(n).mode in ("out", "pwm")]
+            outs = [(n, hub.gpio.spec(n).title) for n in hub.gpio.names
+                    if hub.gpio.spec(n).mode in ("out", "pwm") and not is_zero(n)]       # 팬은 Pi 4 핀만
             fs.append(Field("fan", KO_ZH(lang, "팬 핀", "风扇引脚"), [("", KO_ZH(lang, "없음", "无"))] + outs,
                             locked=locked_f))
             fs.append(Field("on_c", KO_ZH(lang, "팬 켜짐", "风扇开"),
@@ -386,7 +451,7 @@ class GpioSettingsApp(FormScreen):
                 if len(pins) != len(set(pins)):
                     return Outcome(toast=(self.title(v.lang), KO_ZH(v.lang, "버튼 둘이 같은 핀이에요", "两个按键用了同一引脚")))
                 warns: list[str] = []
-                used = {p.pin: p.name for p in hub.cfg.pins}
+                used = {p.pin: p.name for p in hub.cfg.pins if not is_zero(p.name)}
                 _parse_buttons(dict(b), locked_pins(hub.lcd), used, warns)
                 if warns:
                     return Outcome(toast=(self.title(v.lang), _first_warning(warns)))
@@ -408,7 +473,7 @@ class GpioSettingsApp(FormScreen):
 # ── 동작 연결 ─────────────────────────────────────────────────────────
 
 WHEN_KINDS = ("note", "melody", "clap", "knock", "morse", "pin", "hold", "time", "temp", "loud", "hour", "alarm",
-              "timer", "start")
+              "timer", "start", "usb", "lan", "wifi", "net", "zero")
 DO_KINDS = ("pin", "scene", "open", "lcd", "theme", "notify", "sound", "morse", "timer", "stopwatch", "alarm", "key")
 TIMER_MINUTES = (1, 3, 5, 10, 15, 20, 25, 30, 45, 60, 90, 120)
 MORSE_WORDS = ("SOS", "OK", "HI", "ON", "OFF", "GO", "YES", "NO", "A", "B", "C")
@@ -423,10 +488,12 @@ DAY_PRESETS = ((), (1, 2, 3, 4, 5), (6, 7), (1,), (2,), (3,), (4,), (5,), (6,), 
 def _when_kinds_text(lang):
     ko = {"note": "음(휘파람)", "melody": "멜로디", "clap": "박수", "knock": "비밀 박자", "morse": "모스 단어",
           "pin": "핀 입력", "hold": "오래 켜짐/꺼짐", "time": "시각", "temp": "CPU 온도", "loud": "큰 소리",
-          "hour": "매시 정각", "alarm": "알람이 울릴 때", "timer": "타이머가 끝날 때", "start": "시작할 때"}
+          "hour": "매시 정각", "alarm": "알람이 울릴 때", "timer": "타이머가 끝날 때", "start": "시작할 때",
+          "usb": "USB 꽂기·뽑기", "lan": "랜선", "wifi": "Wi-Fi", "net": "인터넷", "zero": "제로 연결"}
     zh = {"note": "音(口哨)", "melody": "旋律", "clap": "拍手", "knock": "暗号节奏", "morse": "摩尔斯单词",
           "pin": "引脚输入", "hold": "长时间开/关", "time": "时间", "temp": "CPU 温度", "loud": "大声",
-          "hour": "整点", "alarm": "闹钟响时", "timer": "计时结束时", "start": "启动时"}
+          "hour": "整点", "alarm": "闹钟响时", "timer": "计时结束时", "start": "启动时",
+          "usb": "USB 插拔", "lan": "网线", "wifi": "Wi-Fi", "net": "网络", "zero": "Zero 连接"}
     return zh if lang == "zh" else ko
 
 
@@ -468,6 +535,8 @@ def bind_to_form(d: dict) -> dict:
             vals.update(wk="temp", op=w.op, tnum=int(w.num))
         elif w.kind == "loud":
             vals.update(wk="loud", lnum=int(w.num))
+        elif w.kind in LINK_EVENTS:
+            vals.update(wk=w.kind, nev=w.arg)
         else:
             vals["wk"] = w.kind
     try:
@@ -568,6 +637,9 @@ class BindEdit(FormScreen):
             fs.append(Field("tnum", KO_ZH(lang, "온도", "温度"), [(c, f"{c}°C") for c in range(40, 95, 5)]))
         elif wk == "loud":
             fs.append(Field("lnum", KO_ZH(lang, "기준", "阈值"), [(d, f"{d}dB") for d in range(-40, 0, 5)]))
+        elif wk in LINK_EVENTS:
+            fs.append(Field("nev", KO_ZH(lang, "때", "时机"),
+                            [(e, LINK_TEXT["zh" if lang == "zh" else "ko"][wk][e]) for e in LINK_EVENTS[wk]]))
         dk_text = _do_kinds_text(lang)
         outs = self._pins(lambda s: s.is_output)
         scenes = [(s.name, s.title) for s in self.hub.scenes.scenes.values()] if self.hub else []
@@ -645,6 +717,8 @@ class BindEdit(FormScreen):
             return f"temp:{v['op']}{v['tnum']}"
         if wk == "loud":
             return f"loud:{v['lnum']}"
+        if wk in LINK_EVENTS:
+            return f"{wk}:{v['nev']}"
         return str(wk)
 
     def do_str(self, lang: str) -> str:
@@ -715,9 +789,14 @@ class BindEdit(FormScreen):
 
 
 def _ready_ids() -> set:
+    """'앱 열기'에 고를 수 있는 만든 앱 (메뉴의 모든 묶음)."""
+    from .clock_apps import FACTORIES as C
     from .gpio_apps import FACTORIES as G
+    from .net_apps import FACTORIES as N
     from .registry import CLASSIC
-    return set(G) | set(FACTORIES) | set(CLASSIC)
+    from .sound_apps import FACTORIES as S
+    from .zero_apps import FACTORIES as Z
+    return set(G) | set(FACTORIES) | set(CLASSIC) | set(C) | set(S) | set(Z) | set(N)
 
 
 def bind_row(hub, b: Bind, lang: str) -> Row:
