@@ -63,7 +63,7 @@ def test_alarm_rings_once_and_survives_backward_jump():
     b.eng.stop_ring(b.now)
     b.jump(-40)                                          # 벽시계가 07:29로 뒤로 튐
     b.step(1, 60)
-    assert b.eng.ring is None and b.fired == ["alarm"]
+    assert b.eng.ring is None and b.fired == ["alarm", "end:alarm"]   # 한 번만 울리고, 끌 때 끝을 알림
 
 
 def test_forward_jump_skips_old_alarms_but_catches_recent():

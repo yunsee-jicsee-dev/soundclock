@@ -174,6 +174,7 @@ class ClockEngine:
                 r = self.snooze_at[1]
                 self.snooze_at = None
                 self._start_ring(Ring(r.kind, r.title, r.body, r.big, now, r.index), now, sub=r.sub)
+                self.fire(r.kind)                          # 다시 울림: 끄면서 되돌린 연결을 다시
             if now >= self._sun_next:
                 self._sun_next = now + 1.0
                 self._tick_sunrise(wall)
@@ -260,12 +261,15 @@ class ClockEngine:
                 self.set_pin(pin, "on" if on else "off")
 
     def _stop(self, now: float, why: str) -> None:
+        kind = self.ring.kind if self.ring is not None else ""
         self.ring = None
         self._whistle.clear()
         if self.state.alarm_pin and self._blink_on is not None:
             self.set_pin(self.state.alarm_pin, "off")
         self._blink_on = None
         self.on_ring(None)
+        if kind:
+            self.fire("end:" + kind)                 # 울리는 동안 켠 연결 핀을 돌려놓는다
 
     def stop_ring(self, now: float, why: str = "key") -> bool:
         with self._lock:

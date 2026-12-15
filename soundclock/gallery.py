@@ -26,7 +26,7 @@ from .sound.out import SoundOut
 from .clocks import ClockEngine, Ring
 from .ui.registry import Services
 from .ui.sound_apps import MelodyLearn, MorseSend
-from .demo import DemoZero, demo_net
+from .demo import DemoZero, demo_mqtt, demo_net
 from .zero.store import PairStore
 
 # LCD에서 만든 것처럼 상태 파일에 넣는다 (config.toml 없이)
@@ -150,7 +150,10 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
                     {"hh": 14, "mm": 20, "days": [False] * 7, "on": False, "sunrise": False}]
     state.sunrise_pin = "led"
     clocks = ClockEngine(state)
-    svc = Services(hub=hub, speaker=speaker, listen=listen, cfg=Config(), clocks=clocks, zero=zero, net=net)
+    mqtt = demo_mqtt(out / ".tmp" / "mqtt.json", hub=hub, zero=zero, net=net, lang=lambda: lang,
+                     clock=lambda: clk.mono, wall=lambda: clk.wall, note="快递到了" if lang == "zh" else "택배가 왔어요")
+    svc = Services(hub=hub, speaker=speaker, listen=listen, cfg=Config(), clocks=clocks, zero=zero, net=net,
+                   mqtt=mqtt)
     ui = UiConfig()
     s = ScreenController(core, fonts, state, ui, svc=svc)
     paths: list[Path] = []
@@ -196,9 +199,12 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     for name, scr in (("pinedit", PinEdit(core, fonts, svc, "relay", lang)),
                       ("pinedit_new", PinEdit(core, fonts, svc, None, lang)),
                       ("sceneedit", SceneEdit(core, fonts, svc, "movie", lang)),
-                      ("bindedit", BindEdit(core, fonts, svc, 1))):
+                      ("bindedit", BindEdit(core, fonts, svc, 1)),
+                      ("bindedit_revert", BindEdit(core, fonts, svc, 3))):       # 온도 > 70 → 팬: 끝나면 칸
         if name == "pinedit":
             scr.list.sel = 3
+        if name == "bindedit_revert":                                          # '끝나면' 칸을 보이게
+            scr.list.sel = [f.key for f in scr.current_fields(lang)].index("revert")
         s.navigator.stack[:] = ["menu", "pins", scr]
         shot(name)
     del view
@@ -288,6 +294,7 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     s.ring = None
     clk.wall = wall_keep
     _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot)
+    _admin_and_mqtt_shots(s, core, fonts, svc, clk, lang, shot)
     s.navigator.stack[:] = ["menu", "cat:sound", ComingSoon(core, fonts, svc, "tuner")]
     shot("coming_soon")
     s.navigator.stack[:] = []
@@ -299,24 +306,18 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     return paths
 
 
-def _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot) -> None:
-    """4단계: 제로 묶음 7개 + 연결 묶음 5개 + 찾기·코드·글자 입력·확인 창·자세히 화면."""
+def _helpers(s, clk, shot):
+    """→ (view, show, busy): 화면을 쌓고 백그라운드 일이 끝난 뒤 찍기."""
     from .net.jobs import Job
-    from .ui.edit_apps import PinEdit
-    from .ui.net_apps import IfaceScreen, NetHistoryScreen, UsbDevScreen
-    from .ui.widgets import ConfirmScreen, JobHolder, TextEntry
-    from .ui.zero_apps import POWER_BODY, PairCodeEntry, ZFindScreen, ZHelpScreen, ZWifiScreen
-    zh = lang == "zh"
-    zero, net = svc.zero, svc.net
+    from .ui.widgets import JobHolder
 
     def view():
         return s._ctx_view(clk.mono)
 
     def settle(scr) -> None:
         """화면의 백그라운드 일이 끝나고 결과가 그려질 때까지 (진짜 스레드라 잠깐 기다린다)."""
-        from datetime import datetime as _dt
         for _ in range(6):
-            s.frame(clk.mono, _dt.fromtimestamp(clk.wall), None, 0.0, False)
+            s.frame(clk.mono, datetime.fromtimestamp(clk.wall), None, 0.0, False)
             holders = [h for h in vars(scr).values() if isinstance(h, JobHolder) and h.job is not None]
             if not holders:
                 return
@@ -337,6 +338,18 @@ def _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot) -> None:
         """끝나지 않는 일 (돌아가는 표시를 찍으려고)."""
         holder.job = Job(lambda: (True, None), start=False)
         holder.label = label
+    return view, show, busy
+
+
+def _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot) -> None:
+    """4단계: 제로 묶음 7개 + 연결 묶음 5개 + 찾기·코드·글자 입력·확인 창·자세히 화면."""
+    from .ui.edit_apps import PinEdit
+    from .ui.net_apps import IfaceScreen, NetHistoryScreen, UsbDevScreen
+    from .ui.widgets import ConfirmScreen, TextEntry
+    from .ui.zero_apps import POWER_BODY, PairCodeEntry, ZFindScreen, ZHelpScreen, ZWifiScreen
+    zh = lang == "zh"
+    zero, net = svc.zero, svc.net
+    view, show, busy = _helpers(s, clk, shot)
 
     for app_id in ("zconnect", "zstatus", "zpins", "zpinmap", "zsensors", "znet", "zpower"):
         show(["menu", "cat:zero", app_id], f"app_{app_id}")
@@ -400,3 +413,38 @@ def _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot) -> None:
     show(["menu", "zpins"], "zpins_offline")
     show(["menu", "zsensors"], "zsensors_offline")
     zero.set_online(True)
+
+
+def _admin_and_mqtt_shots(s, core, fonts, svc, clk, lang, shot) -> None:
+    """제로 관리(2.0) 10개 + 작업·서비스·파일 보기, MQTT · HA (앱·상태·보내는 것·연결 방법·브로커·찾기·만들기)."""
+    from .ui.mqtt_apps import LiveView, MqttBrokerScreen, MqttFindScreen, entity_lines, help_lines, status_lines
+    from .ui.zero_admin_apps import RemoteJob, TextView, ZFileView, ZJobView, ZSvcInfo
+    from .ui.zero_apps import KO_ZH
+    zero, b = svc.zero, svc.mqtt
+    view, show, busy = _helpers(s, clk, shot)
+    # 제로 관리: 패키지 설치 작업이 도는 중
+    ok, res = zero.request("job_start", kind="apt", action="install", pkgs=["htop"])
+    show(["menu", "zpkg", ZJobView(core, fonts, svc, RemoteJob(zero, res["jid"], res["title"]))], "zjob_apt")
+    for app_id in ("zpkg", "zshell", "zjobs", "zsvc", "zlogs", "zssh", "zfiles", "zcam", "zupdate"):
+        show(["menu", "cat:zero", app_id], f"app_{app_id}")
+    show(["menu", "zsvc", ZSvcInfo(core, fonts, svc, "ssh.service")], "zsvcinfo")
+    show(["menu", "zfiles", ZFileView(core, fonts, svc, "/home/pi/memo.txt", 156)], "zfile")
+    show(["menu", "cat:system", "sysupdate"], "app_sysupdate")
+    # MQTT · Home Assistant
+    b.step(clk.mono)                                     # 그새 읽은 1-Wire 온도까지 알린다
+    show(["menu", "cat:connect", "mqtt"], "app_mqtt")
+    show(["menu", "mqtt", LiveView(core, fonts, svc, KO_ZH(lang, "MQTT 상태", "MQTT 状态"),
+                                   lambda: (True, status_lines(b, lang)))], "mqtt_state")
+    show(["menu", "mqtt", TextView(core, fonts, svc, KO_ZH(lang, "보내는 것", "发布的实体"),
+                                   load=lambda: (True, entity_lines(b, lang)))], "mqtt_entities")
+    show(["menu", "mqtt", TextView(core, fonts, svc, KO_ZH(lang, "HA 연결 방법", "连接 HA 的方法"),
+                                   load=lambda: (True, help_lines(b, lang)))], "mqtt_help")
+    show(["menu", "mqtt", MqttBrokerScreen(core, fonts, svc)], "mqtt_broker")
+    found = [("192.168.0.5", "auth"), ("homeassistant.local", "auth"), ("127.0.0.1", "open")]
+    show(["menu", "mqtt", MqttFindScreen(core, fonts, svc, finder=lambda first, ifaces: found)], "mqtt_find")
+    app = s.registry.get("mqtt")
+    out = app.pick("zero", view())
+    show(["menu", "mqtt", out.push], "mqtt_zero_confirm")
+    ok, res = zero.request("job_start", kind="sh", cmd="bash ~/.soundclock-mqtt.sh ~/.soundclock-mqtt.pw",
+                           title="MQTT 브로커 만들기", limit=900)
+    show(["menu", "mqtt", ZJobView(core, fonts, svc, RemoteJob(zero, res["jid"], res["title"]))], "mqtt_zero_job")

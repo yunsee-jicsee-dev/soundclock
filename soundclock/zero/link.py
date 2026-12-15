@@ -6,11 +6,16 @@
 - 3초마다 ping, 10초 동안 아무것도 안 오면 끊긴 것으로 본다.
 - 처음 붙을 때(앱을 막 켰을 때) 제로 출력 값을 따른다: Pi 4를 다시 켜도 제로 전등이 그대로.
   그 뒤로는 Pi 4 값이 기준이다. 끊긴 동안 바꾼 값은 다시 붙을 때 맞춘다.
+- 에이전트 2.0의 관리 요청(proto.SIGNED_OPS)에는 request()가 알아서 서명을 붙인다. 파일 보내기·받기,
+  에이전트 업데이트, 길 속도 재기는 여러 요청을 잇는 도우미(send_file·get_file·update_agent·speed_test).
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import logging
+import os
 import select
 import socket
 import threading
@@ -22,8 +27,8 @@ from ..net import sysnet
 from ..net.cmd import run_cmd
 from ..net.jobs import Job
 from . import discover as disco
-from .proto import (AGENT_APP, DEAD_AFTER_S, DISCO_PORT, PING_EVERY_S, PORT, LineReader, auth_mac, encode,
-                    new_nonce, new_token, valid_code, welcome_mac)
+from .proto import (AGENT_APP, CHUNK, DEAD_AFTER_S, DISCO_PORT, PING_EVERY_S, PORT, SIGNED_OPS, LineReader,
+                    auth_mac, encode, new_nonce, new_token, req_sig, valid_code, welcome_mac)
 from .store import PairStore
 
 log = logging.getLogger(__name__)
@@ -36,6 +41,8 @@ OFF_MODES = ("keep", "off")
 LOW_VOLT_REPEAT_S = 600.0         # 전압 부족 알림 사이 (같은 문제를 자꾸 알리지 않게)
 
 NOT_ONLINE = "제로에 연결되어 있지 않아요"
+OLD_AGENT = "제로 에이전트가 예전 것이에요 (제로 → 제로 업데이트)"
+MAX_GET = 16 << 20
 
 
 class ZeroLink:
@@ -87,11 +94,27 @@ class ZeroLink:
         self._low_volt = False
         self._low_volt_at = -LOW_VOLT_REPEAT_S
         self._sock: socket.socket | None = None
+        self._nonces = ("", "")                   # 이 연결의 (제로 nonce, Pi 4 nonce): 관리 요청 서명
+        self.jobs_done: deque = deque(maxlen=20)  # 제로가 알려 준 끝난 작업 (job_done)
 
     # ── 바깥에서 ──
     @property
     def paired(self) -> bool:
         return self.store.paired
+
+    @property
+    def agent_ver(self) -> str:
+        return str(self.hello.get("ver", "")) if self.online else ""
+
+    def has(self, cap: str) -> bool:
+        """붙어 있는 에이전트가 이 기능(2.0 caps)을 아는지."""
+        caps = self.hello.get("caps") if self.online else None
+        return isinstance(caps, list) and cap in caps
+
+    @property
+    def admin(self) -> bool:
+        """제로에서 관리 기능을 켜 뒀는지 (2.0, 기본 켬)."""
+        return bool(self.hello.get("admin", False)) if self.online else False
 
     def start(self) -> None:
         if self._thread is None:
@@ -156,8 +179,15 @@ class ZeroLink:
                 return False, NOT_ONLINE
             rid = self._next_id
             self._next_id += 1
+            msg = {"op": op, "id": rid, **args}
+            if op in SIGNED_OPS:
+                zn, pn = self._nonces
+                token = self.store.token
+                if not (zn and pn and token):
+                    return False, OLD_AGENT
+                msg["sig"] = req_sig(token, zn, pn, msg)
             self._pending[rid] = (ev, box)
-            self._outq.append(encode({"op": op, "id": rid, **args}))
+            self._outq.append(encode(msg))
         self._wake()
         if not ev.wait(timeout):
             with self._lock:
@@ -172,6 +202,93 @@ class ZeroLink:
 
     def job(self, op: str, timeout: float = 10.0, **args) -> Job:
         return Job(lambda: self.request(op, timeout, **args))
+
+    # ── 여러 요청을 잇는 도우미 (화면의 Job에서 부른다) ──
+    def send_file(self, data: bytes, remote: str, progress=None, mode: int | None = None) -> tuple:
+        """Pi 4의 바이트 → 제로 파일 (집 폴더나 /tmp). (ok, {path,size} 또는 오류)."""
+        sha = hashlib.sha256(data).hexdigest()
+        off = 0
+        while True:
+            chunk = data[off:off + CHUNK]
+            final = off + len(chunk) >= len(data)
+            args = {"path": remote, "offset": off, "data": base64.b64encode(chunk).decode(), "final": final}
+            if final:
+                args["sha"] = sha
+                if mode is not None:
+                    args["mode"] = mode
+            ok, res = self.request("file_put", 20.0, **args)
+            if not ok:
+                return False, res
+            off += len(chunk)
+            if progress is not None:
+                progress(off, len(data))
+            if final:
+                return True, res
+
+    def get_file(self, remote: str, progress=None, max_size: int = MAX_GET) -> tuple:
+        """제로 파일 → (ok, 바이트 또는 오류)."""
+        out = bytearray()
+        while True:
+            ok, res = self.request("file_get", 20.0, path=remote, offset=len(out), n=CHUNK)
+            if not ok:
+                return False, res
+            if not isinstance(res, dict):
+                return False, "제로의 답이 이상해요"
+            if res.get("size", 0) > max_size:
+                return False, "파일이 너무 커요"
+            chunk = base64.b64decode(str(res.get("data", "")))
+            out += chunk
+            if progress is not None:
+                progress(len(out), res.get("size", 0))
+            if res.get("eof") or not chunk:
+                return True, bytes(out)
+
+    def update_agent(self, data: bytes, progress=None) -> tuple:
+        """새 에이전트 파일을 보낸다. 제로가 시험해 보고 바꾼 뒤 다시 시작한다 (그동안 잠깐 끊긴다)."""
+        if not self.has("update"):
+            return False, OLD_AGENT
+        ok, res = self.request("update_begin", 10.0, size=len(data), sha=hashlib.sha256(data).hexdigest())
+        if not ok:
+            return False, res
+        off = 0
+        while off < len(data):
+            chunk = data[off:off + CHUNK]
+            ok, res = self.request("update_chunk", 20.0, offset=off, data=base64.b64encode(chunk).decode())
+            if not ok:
+                return False, res
+            off += len(chunk)
+            if progress is not None:
+                progress(off, len(data))
+        return self.request("update_commit", 90.0)
+
+    def speed_test(self, rounds: int = 4) -> tuple:
+        """제로까지 왕복 시간(ms)과 받기·보내기 속도(바이트/초). 요청을 차례로 보내서 잰다."""
+        if not self.has("speed"):
+            return False, OLD_AGENT
+        rtts = []
+        for _ in range(5):
+            t = time.perf_counter()
+            ok, res = self.request("speed", 5.0, down=0)
+            if not ok:
+                return False, res
+            rtts.append(time.perf_counter() - t)
+        t = time.perf_counter()
+        for _ in range(rounds):
+            ok, res = self.request("speed", 10.0, down=CHUNK)
+            if not ok:
+                return False, res
+        down_s = time.perf_counter() - t
+        blob = base64.b64encode(os.urandom(CHUNK)).decode()
+        t = time.perf_counter()
+        for _ in range(rounds):
+            ok, res = self.request("speed", 10.0, up=blob)
+            if not ok:
+                return False, res
+        up_s = time.perf_counter() - t
+        rtts.sort()
+        return True, {"rtt_ms": round(rtts[len(rtts) // 2] * 1000.0, 1),
+                      "down": int(rounds * CHUNK / max(down_s, 1e-6)), "up": int(rounds * CHUNK / max(up_s, 1e-6)),
+                      "path": self.route.path if self.route is not None else ""}
 
     # 장치 (GpioManager가 연 제로 핀)
     def attach(self, dev) -> None:
@@ -404,14 +521,14 @@ class ZeroLink:
             sock.close()
             self.problem = "제로의 답이 이상해요"
             return "fail"
-        self._go_online(sock, route, hello, reply)
+        self._go_online(sock, route, hello, reply, (str(hello.get("nonce", "")), nonce))
         try:
             self._loop(sock, reader)
         finally:
             self._go_offline(sock)
         return "ok"
 
-    def _go_online(self, sock, route, hello: dict, welcome: dict) -> None:
+    def _go_online(self, sock, route, hello: dict, welcome: dict, nonces: tuple = ("", "")) -> None:
         sock.setblocking(False)
         adopt = []
         with self._lock:
@@ -426,6 +543,7 @@ class ZeroLink:
             dev.adopt(w.get("level", 0.0), w.get("angle"))
         with self._lock:
             self._sock = sock
+            self._nonces = nonces
             self.route = route
             self.hello = hello
             self.problem = ""
@@ -448,6 +566,7 @@ class ZeroLink:
             was = self.online
             self.online = False
             self._sock = None
+            self._nonces = ("", "")
             self.since = self.clock()
             self.latency_ms = None
             pending, self._pending = self._pending, {}
@@ -584,6 +703,11 @@ class ZeroLink:
                 self.on_toast("제로 핀", str(warns[0])[:60])
         elif op == "wifi_switch":
             self._on_wifi_switch(m)
+        elif op == "job_done":
+            self.jobs_done.append(m)
+            state = m.get("state")
+            word = {"done": "끝났어요", "failed": "실패했어요", "cancelled": "멈췄어요"}.get(state, str(state))
+            self.on_toast("제로 작업", f"{str(m.get('title', ''))[:30]} · {word}")
         elif op == "reply":
             with self._lock:
                 p = self._pending.pop(m.get("id"), None)

@@ -507,9 +507,23 @@ def _do_kinds_text(lang):
     return zh if lang == "zh" else ko
 
 
+def revert_info(v: dict) -> bool | None:
+    """편집기 값으로 본 '끝나면' 칸: 끝이 있는 조건 + 되돌릴 수 있는 동작이면 기본값, 아니면 None."""
+    wk, dk = v.get("wk"), v.get("dk")
+    if dk not in ("pin", "scene") or (dk == "pin" and v.get("dval") == "pulse"):
+        return None
+    if wk == "pin":
+        return False if v.get("pev") in ("press", "long") else None
+    if wk in ("hold", "temp", "loud", "alarm", "timer") or wk in LINK_EVENTS:
+        return True
+    return None
+
+
 def bind_to_form(d: dict) -> dict:
     """저장한 연결(dict) → 편집기 값."""
     vals = {"cooldown": float(d.get("cooldown", 1.0)), "enabled": bool(d.get("enabled", True))}
+    if isinstance(d.get("revert"), bool):
+        vals["revert"] = d["revert"]
     try:
         w = parse_when(d.get("when"))
     except ValueError:
@@ -688,10 +702,20 @@ class BindEdit(FormScreen):
         elif dk == "alarm":
             fs.append(Field("alm", KO_ZH(lang, "동작", "动作"),
                             [("stop", KO_ZH(lang, "끄기", "关闭")), ("snooze", KO_ZH(lang, "다시 울림", "稍后再响"))]))
+        dflt = revert_info(v)
+        if dflt is not None:
+            back = (True, KO_ZH(lang, "원래대로", "恢复原状"))
+            keep = (False, KO_ZH(lang, "그대로", "保持不变"))
+            label = KO_ZH(lang, "뗄 때", "松开时") if wk == "pin" else KO_ZH(lang, "끝나면", "结束后")
+            fs.append(Field("revert", label, [back, keep] if dflt else [keep, back]))
         fs.append(Field("cooldown", KO_ZH(lang, "쉬는 시간", "冷却"),
                         [(c, f"{c:g}s") for c in (0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0)]))
         fs.append(Field("enabled", KO_ZH(lang, "켜짐", "启用"), _yes_no(lang)))
         return fs
+
+    def changed(self, key, lang):
+        if key in ("wk", "pev"):
+            self.values.pop("revert", None)         # 조건이 바뀌면 그 조건의 기본값으로
 
     def when_str(self) -> str:
         v = self.values
@@ -769,6 +793,8 @@ class BindEdit(FormScreen):
             return Outcome(toast=(self.title(v.lang), str(e)[:60] or KO_ZH(v.lang, "빈 칸이 있어요", "有空栏")))
         d = {"when": when, "do": do, "cooldown": float(self.values["cooldown"]),
              "enabled": bool(self.values["enabled"])}
+        if revert_info(self.values) is not None:
+            d["revert"] = bool(self.values.get("revert"))
         lst = [dict(x) for x in hub.state.binds]
         if self.index is None:
             if len(lst) >= MAX_LCD_BINDS:
@@ -815,6 +841,8 @@ def bind_row(hub, b: Bind, lang: str) -> Row:
         right = action_text(a, lang, pin_title, scene_t) if a is not None else ""
     if len(b.actions) > 1:
         right += f" +{len(b.actions) - 1}"
+    if hub is not None and hub.binds.active(b):
+        right = "● " + right                        # 조건이 이어지는 중 (끝나면 되돌림)
     if b.last_error:
         right = "! " + right
     return Row(left, right, icon="link" if b.origin == "lcd" else "list", dim=not b.enabled)

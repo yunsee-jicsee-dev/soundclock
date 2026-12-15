@@ -22,7 +22,7 @@ BUTTON_CMDS = {"up": "up", "down": "down", "left": "left", "right": "right", "ok
 
 SOURCES = ("lcd", "note", "melody", "clap", "knock", "morse", "button", "schedule", "scene",
            "terminal", "follow", "fan", "blink", "alarm", "auto_off", "zero", "external", "net",
-           "start", "end")
+           "start", "end", "mqtt")
 
 
 @dataclass
@@ -207,6 +207,17 @@ class GpioManager:
     def level(self, name: str) -> float:
         with self._lock:
             return self.pins[name].level
+
+    def state_value(self, name: str) -> str:
+        """지금 상태를 그대로 다시 만드는 값 말 (연결 되돌리기용). 잠깐 켜기 중이면 끝난 뒤 값."""
+        with self._lock:
+            p = self.pins[name]
+            lvl = p.pulse_restore if p.pulse_until is not None else p.level
+            if p.spec.mode == "servo":
+                return "off" if p.angle is None else f"{int(round(p.angle))}deg"
+            if p.spec.mode == "pwm":
+                return f"{int(round(lvl * 100))}%"
+            return "on" if lvl > 0 else "off"
 
     def on_since(self, name: str) -> float:
         with self._lock:

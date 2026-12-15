@@ -115,7 +115,10 @@ def _triangle(core, fb, x, y, direction, color):
 
 def draw_title(core, fonts, fb, title: str, corner: str, v) -> None:
     ui, small = _faces(v.lang)
-    _text(core, fonts, fb, title, 6, 3, ui, v.theme.fg)
+    room = 134                                    # 6 ~ 140 (그 오른쪽은 상태 점)
+    if corner:
+        room -= fonts.width(corner, *small) + 4   # 모서리 글자(23s · 1/9 …)와 겹치지 않게
+    _text(core, fonts, fb, fonts.fit(title, *ui, max(0, room)), 6, 3, ui, v.theme.fg)
     if corner:
         _text(core, fonts, fb, corner, 140, 4, small, v.theme.dim, "right")
 

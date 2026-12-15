@@ -131,7 +131,7 @@ class JobHolder:
         return done(j.ok, j.data if j.ok else j.error, v)
 
     def draw(self, scr: Screen, fb, v, y: int = 100) -> None:
-        if self.job is None:
+        if self.job is None or not self.label:          # 말 없는 일 = 몰래 새로 읽기 (표시 안 함)
             return
         _, small = _faces(v.lang)
         spin = SPINNER[int(v.now * 8) % len(SPINNER)]

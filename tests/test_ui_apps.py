@@ -272,5 +272,7 @@ def test_gallery_renders_all_screens(tmp_path, caplog, lang):
     assert len(paths) > 100 and (tmp_path / "g" / "sheet.png").exists()
     names = {p.name.split("_", 1)[1] for p in paths if "_" in p.name}
     assert {"app_zconnect.png", "zpair_code.png", "app_wifi.png", "usbdev_storage.png"} <= names
+    assert {"app_zpkg.png", "zjob_apt.png", "app_sysupdate.png", "bindedit_revert.png", "app_mqtt.png",
+            "mqtt_state.png", "mqtt_help.png", "mqtt_find.png", "mqtt_zero_job.png"} <= names
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert not errors, errors

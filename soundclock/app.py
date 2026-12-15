@@ -44,13 +44,14 @@ LCD_ACTIONS = {"home": "home", "menu": "menu", "back": "back", "next": "right", 
 
 class App:
     def __init__(self, cfg, state: State, state_path, *, display, audio, keyboard, vk, notifier, core, fonts,
-                 clock=time.monotonic, wall=datetime.now, hub=None, speaker=None, zero=None, net=None):
+                 clock=time.monotonic, wall=datetime.now, hub=None, speaker=None, zero=None, net=None, mqtt=None):
         self.cfg, self.state, self.state_path = cfg, state, state_path
         self.display, self.audio, self.keyboard, self.vk, self.notifier = display, audio, keyboard, vk, notifier
         self.core, self.fonts, self.clock, self.wall = core, fonts, clock, wall
         self.hub = hub
         self.zero = zero                     # zero.link.ZeroLink (없으면 None)
         self.net = net                       # net.monitor.NetMonitor (없으면 None)
+        self.mqtt = mqtt                     # iot.hass.HassBridge (없으면 None)
         self.speaker = speaker if speaker is not None else SoundOut(volume=state.volume, clock=clock)
         self.listen = SoundCommands(state, fire=(hub.binds.fire if hub is not None else None),
                                     melodies=self._melodies, morse_wanted=self._morse_wanted,
@@ -62,7 +63,7 @@ class App:
                                   set_pin=self._clock_pin, pin_value=self._clock_pin_value,
                                   on_ring=self._on_ring)
         self.svc = Services(hub=hub, speaker=self.speaker, listen=self.listen, cfg=cfg, clocks=self.clocks,
-                            zero=zero, net=net)
+                            zero=zero, net=net, mqtt=mqtt)
         self.screen = ScreenController(core, fonts, state, cfg.ui, intro=True, svc=self.svc)
         self.analyzer = Analyzer(cfg.audio)
         self.tracker = NoteCommandTracker(cfg.notes)
@@ -88,6 +89,9 @@ class App:
             net.on_event = self._on_net_event
             if zero is not None:
                 net.on_ifaces = zero.iface_changed
+        if mqtt is not None:
+            mqtt.notify = self.on_gpio_notice           # HA → 알림 (서비스 스레드에서)
+            mqtt.lang = lambda: self.state.language
 
     # ── 제로·네트워크 (연결 스레드·감시 스레드에서) ──
     def _on_zero_state(self, online: bool, path: str) -> None:
@@ -464,6 +468,8 @@ class App:
             self.net.start()
         if self.zero is not None:
             self.zero.start()
+        if self.mqtt is not None:
+            self.mqtt.start()
 
     def _analysis_loop(self) -> None:
         buf = self.audio.buf
@@ -523,6 +529,11 @@ class App:
             self.speaker.close()
         except Exception:
             log.exception("스피커 정리 오류")
+        if self.mqtt is not None:                       # 먼저: HA에 "꺼짐(offline)"을 알리고 끊는다
+            try:
+                self.mqtt.stop()
+            except Exception:
+                log.exception("MQTT 정리 오류")
         if self.zero is not None:                       # GPIO보다 먼저: 제로 핀은 제로의 "끊기면" 설정을 따른다
             self.zero.on_state = lambda online, path: None
             try:

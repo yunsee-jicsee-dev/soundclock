@@ -274,6 +274,10 @@ class ScreenController:
             self.toast(out.toast[0], out.toast[1], now)
         was_root = self.navigator.at_root
         if out.push is not None:
+            if out.pop:                                          # 바꾸기: 확인 창 등을 닫고 새 화면
+                for _ in range(out.pop if type(out.pop) is int else 1):
+                    if self.navigator.pop() is None:
+                        break
             self._begin_move(self.navigator.push(out.push), was_root, now)
         elif out.pop:
             n = out.pop if type(out.pop) is int else 1          # pop=2: 편집기에서 지운 뒤 상세 화면까지

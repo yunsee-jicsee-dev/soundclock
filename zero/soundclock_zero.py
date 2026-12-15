@@ -11,6 +11,9 @@
   코드는 남아 있어서, Pi 4를 새로 깔아도 같은 코드로 다시 짝을 맺을 수 있다 (틀리면 잠깐 잠김).
 - 찾기: UDP 47812에 "probe"가 오면 "here"로 답한다 (IPv4 방송, IPv6 링크 로컬 멀티캐스트).
 - 프로토콜: 한 줄에 JSON 하나. 자세한 것은 Pi 4 쪽 soundclock/zero/proto.py.
+- 2.0 관리 기능 (Pi 4 LCD에서): 원격 설치(apt·pip), 명령 실행(작업), 서비스·로그, SSH(켜기·열쇠·
+  비밀번호 로그인), 파일, 카메라, 자체 업데이트(시험해 보고 바꾸고, 시작하자마자 멈추면 예전 것으로).
+  관리 요청은 요청마다 HMAC 서명이 붙어야 한다. 제로에서 --admin off로 끌 수 있다.
 
 명령:
   python3 soundclock_zero.py              # 서비스로 돌기
@@ -18,10 +21,13 @@
   python3 soundclock_zero.py --new-code   # 코드 새로 만들기 (예전 코드는 못 씀)
   python3 soundclock_zero.py --unpair     # 짝 풀기 (Pi 4가 다시 코드로 맺어야 함)
   python3 soundclock_zero.py --fake       # GPIO 없이 시험
+  python3 soundclock_zero.py --admin off  # 관리 기능 끄기 (on으로 다시 켜기)
+  python3 soundclock_zero.py --self-test  # 이 파일이 제대로 도는지만 보기
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import json
@@ -30,6 +36,7 @@ import os
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -40,7 +47,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-VERSION = "1.0"
+VERSION = "2.0"
 PORT = 47811
 DISCO_PORT = 47812
 MCAST6 = "ff02::114"              # IANA "실험용" 링크 로컬 그룹
@@ -148,6 +155,15 @@ class Store:
         self.data["code"] = new_code()
         self.save()
         return self.code
+
+    @property
+    def admin(self) -> bool:
+        """관리 기능 (설치·명령·서비스·SSH·파일·업데이트). 기본 켬."""
+        return self.data.get("admin", True) is not False
+
+    def set_admin(self, on: bool) -> None:
+        self.data["admin"] = bool(on)
+        self.save()
 
 
 def auth_mac(token_hex: str, zero_nonce: str, pi_nonce: str) -> str:
@@ -844,6 +860,808 @@ def onewire(root: str = "/sys/bus/w1/devices") -> tuple:
     return out, None
 
 
+# ── 관리 (2.0): 작업·패키지·서비스·로그·SSH·파일·자체 업데이트·카메라 ─────────────
+#
+# 2.0에서 더한 요청은 모두 서명이 있어야 한다: HMAC(열쇠, "req:" + 요청 내용(sig 빼고 키 정렬) + 이 연결의
+# nonce 둘). 요청 번호(id)는 한 연결 안에서 늘 커져야 해서, 엿들은 요청을 다시 보내도 안 된다.
+# 제로에서 --admin off로 끄면 읽기(목록·상태·로그)만 되고, 바꾸는 일(설치·명령·서비스·SSH·파일·업데이트)은 막힌다.
+
+CAPS = ("sign", "jobs", "pkg", "svc", "logs", "ssh", "files", "update", "camera", "speed", "about")
+SIGNED_OPS = ("job_start", "job_poll", "job_cancel", "job_list", "apt_search", "apt_upgradable", "pip_list",
+              "svc_list", "svc_info", "svc_do", "logs", "ssh_info", "ssh_set", "ssh_key_add", "ssh_key_del", "ls",
+              "file_get", "file_put", "update_begin", "update_chunk", "update_commit", "camera", "speed", "about")
+ADMIN_OPS = ("job_start", "job_cancel", "svc_do", "ssh_set", "ssh_key_add", "ssh_key_del", "ls", "file_get",
+             "file_put", "update_begin", "update_chunk", "update_commit", "camera")
+QUICK_OPS = ("job_start", "job_poll", "job_cancel", "job_list", "update_begin", "update_chunk", "file_put", "speed")
+ADMIN_OFF = "제로에서 관리 기능을 꺼 뒀어요 (켜기: soundclock_zero.py --admin on)"
+MAX_JOBS = 2
+KEEP_JOBS = 12
+JOB_LINES = 500
+POLL_LINES = 60
+CHUNK = 32768
+MAX_PUT = 16 << 20
+MAX_AGENT_SIZE = 2 << 20
+CAM_INLINE = 40000
+BOOT_OK_S = 30.0                  # 새 에이전트가 이만큼 멈추지 않고 돌면 "잘 뜸"
+BOOT_FAILS = 3                    # 잘 뜨기 전에 이만큼 거듭 멈추면 예전 에이전트(.bak)로 되돌린다
+PROTECTED_UNITS = {"soundclock-zero.service", "dbus.service", "systemd-journald.service",
+                   "systemd-logind.service", "systemd-udevd.service", "NetworkManager.service"}
+SVC_ACTIONS = ("start", "stop", "restart", "enable", "disable")
+LOG_WHAT = {"warn": ["-b", "-p", "warning"], "all": ["-b"], "kernel": ["-b", "-k"],
+            "agent": ["-u", "soundclock-zero"], "ssh": ["-u", "ssh", "-u", "sshd"]}
+APT_RE = re.compile(r"^[a-z0-9][a-z0-9+.\-]{0,62}$")
+PIP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,79}(\[[A-Za-z0-9,._\-]{1,40}\])?"
+                    r"((==|>=|<=|~=|!=|>|<)[A-Za-z0-9.*+!\-]{1,30})?$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9@._:\-]{1,80}\.service$")
+SSHKEY_RE = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|"
+                       r"sk-ecdsa-sha2-nistp256@openssh\.com) ([A-Za-z0-9+/]+={0,3})( [ -~]{0,100})?$")
+SSHD_DROPIN = "/etc/ssh/sshd_config.d/01-soundclock.conf"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+APT_ENV = ["env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "APT_LISTCHANGES_FRONTEND=none"]
+APT_LOCK = ["-o", "DPkg::Lock::Timeout=120"]
+APT_OPTS = ["-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + APT_LOCK + [
+    "-o", "APT::Status-Fd=1"]
+SUDO_HINT = "제로에서 sudo가 비밀번호를 물어요 (Raspberry Pi OS 첫 사용자는 원래 묻지 않아요)"
+HINTS = (
+    (("a password is required", "a terminal is required"), SUDO_HINT),
+    (("Could not get lock", "is held by process"), "다른 설치가 돌고 있어요 (잠시 뒤에 다시)"),
+    (("dpkg was interrupted",), "'설치 고치기'를 먼저 해요"),
+    (("Temporary failure resolving", "Could not resolve", "Network is unreachable",
+      "Failed to establish a new connection"), "제로가 인터넷에 닿지 않아요"),
+    (("No space left on device",), "제로 저장 공간이 모자라요"),
+    (("Unable to locate package", "No matching distribution found"), "그런 패키지가 없어요 (이름을 확인해요)"),
+    (("ensurepip is not available",), "apt로 python3-venv를 먼저 설치해요"),
+)
+
+
+def req_sig(token_hex: str, zero_nonce: str, pi_nonce: str, msg: dict) -> str:
+    """관리 요청 서명: 요청 내용(sig 빼고, 키 정렬) + 이 연결의 nonce 둘."""
+    body = json.dumps({k: v for k, v in msg.items() if k != "sig"}, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
+    return hmac.new(bytes.fromhex(token_hex), b"req:" + body.encode("utf-8") + b":" + bytes.fromhex(zero_nonce)
+                    + b":" + bytes.fromhex(pi_nonce), hashlib.sha256).hexdigest()
+
+
+def venv_dir() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "soundclock-zero" / "venv"
+
+
+def pretty(argv: list) -> str:
+    """작업 줄에 보일 명령 (sudo·env·-o 옵션은 뺀다)."""
+    if argv[:2] == ["bash", "-lc"] and len(argv) > 2:
+        return argv[2][:200]
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == "-o":
+            skip = True
+        elif a not in ("sudo", "-n", "env", "-y") and not re.match(r"^[A-Z_]+=", a):
+            out.append(a)
+    if out[1:3] == ["-m", "pip"]:
+        out = ["pip"] + [a for a in out[3:] if not a.startswith("--") and a != "off"]
+    elif out[1:3] == ["-m", "venv"]:
+        out = ["python3 -m venv", Path(out[-1]).name]
+    return " ".join(out)[:200]
+
+
+class Job:
+    """오래 걸리는 명령 (설치·업그레이드·사용자 명령). 단계(argv 목록)를 차례로 돌리고 출력을 줄마다 모은다.
+    프로세스는 새 세션으로 띄워서, 멈출 때 자식까지 한꺼번에 끈다."""
+
+    def __init__(self, jid: str, kind: str, title: str, steps: list, *, popen=None, clock=time.monotonic,
+                 env: dict | None = None, timeout: float = 3600.0):
+        self.jid, self.kind, self.title = jid, kind, title
+        self.steps = steps
+        self.popen = popen or subprocess.Popen
+        self.clock = clock
+        self.env = env
+        self.timeout = timeout
+        self.state = "running"                 # running · done · failed · cancelled
+        self.code: int | None = None
+        self.lines: deque = deque(maxlen=JOB_LINES)
+        self.seq = 0
+        self.progress: float | None = None
+        self.phase = ""
+        self.started = clock()
+        self.ended: float | None = None
+        self.proc = None
+        self.cancelled = False
+        self.timed_out = False
+        self._hinted: set = set()
+        self._lock = threading.Lock()
+
+    def add(self, text: str) -> None:
+        with self._lock:
+            self.seq += 1
+            self.lines.append((self.seq, text[:300]))
+
+    def feed(self, line: str) -> None:
+        """출력 한 줄. apt의 상태 줄(pmstatus·dlstatus)은 진행률로만 쓴다."""
+        line = ANSI_RE.sub("", line.rstrip("\r\n"))
+        if "\r" in line:
+            line = line.split("\r")[-1]
+        if line.startswith(("pmstatus:", "dlstatus:")):
+            parts = line.split(":", 3)
+            if len(parts) == 4:
+                try:
+                    self.progress = max(0.0, min(1.0, float(parts[2]) / 100.0))
+                except ValueError:
+                    pass
+                self.phase = parts[3][:60]
+            return
+        if not line.strip():
+            return
+        self.add(line)
+        for i, (needles, hint) in enumerate(HINTS):
+            if i not in self._hinted and any(n in line for n in needles):
+                self._hinted.add(i)
+                self.add("→ " + hint)
+
+    def run(self) -> None:
+        code = 0
+        try:
+            for argv in self.steps:
+                if self.cancelled:
+                    break
+                self.add("$ " + pretty(argv))
+                try:
+                    p = self.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   start_new_session=True, env=self.env, text=True, errors="replace", bufsize=1)
+                except FileNotFoundError:
+                    self.add(f"{argv[0]}이(가) 없어요")
+                    code = 127
+                    break
+                except OSError as e:
+                    self.add(str(e)[:120])
+                    code = 126
+                    break
+                self.proc = p
+                killer = threading.Timer(self.timeout, self._too_long)
+                killer.daemon = True
+                killer.start()
+                try:
+                    for line in p.stdout:
+                        self.feed(line)
+                    code = p.wait()
+                finally:
+                    killer.cancel()
+                    self.proc = None
+                if code != 0:
+                    break
+        except Exception as e:                   # 작업 하나가 에이전트를 멈추지 않게
+            self.add(f"{type(e).__name__}: {e}"[:120])
+            code = 1
+        self.code = code
+        if self.timed_out:
+            self.add("→ 시간이 너무 걸려서 멈췄어요")
+        self.state = "cancelled" if self.cancelled else ("done" if code == 0 else "failed")
+        if self.state == "done":
+            self.progress = 1.0
+        self.ended = self.clock()
+
+    def _too_long(self) -> None:
+        self.timed_out = True
+        self.cancel()
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        p = self.proc
+        if p is None or p.poll() is not None:
+            return
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+        def hard():
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        t = threading.Timer(3.0, hard)
+        t.daemon = True
+        t.start()
+
+    def poll(self, since: int) -> dict:
+        with self._lock:
+            new = [[s, t] for s, t in self.lines if s > since][:POLL_LINES]
+            nxt = new[-1][0] if new else since
+            more = bool(new) and nxt < self.seq
+        end = self.ended if self.ended is not None else self.clock()
+        return {"jid": self.jid, "kind": self.kind, "title": self.title, "state": self.state, "code": self.code,
+                "lines": new, "next": nxt, "more": more, "progress": self.progress, "phase": self.phase,
+                "secs": int(end - self.started)}
+
+    def brief(self) -> dict:
+        with self._lock:
+            tail = [t for _, t in list(self.lines)[-2:]]
+        end = self.ended if self.ended is not None else self.clock()
+        return {"jid": self.jid, "kind": self.kind, "title": self.title, "state": self.state, "code": self.code,
+                "progress": self.progress, "secs": int(end - self.started), "tail": tail}
+
+
+def _names(raw, rx, limit: int = 8) -> list:
+    if isinstance(raw, str):
+        raw = raw.split()
+    if not isinstance(raw, list) or not 1 <= len(raw) <= limit:
+        raise ValueError(f"이름은 1~{limit}개예요")
+    out = []
+    for n in raw:
+        n = str(n).strip()
+        if not rx.match(n):
+            raise ValueError(f"이름이 잘못됐어요: {n[:30]}")
+        out.append(n)
+    return out
+
+
+def apt_lists_old(root: str = "/var/lib/apt/lists", max_age: float = 86400.0) -> bool:
+    try:
+        ages = [time.time() - e.stat().st_mtime for e in os.scandir(root) if e.name.endswith("Packages")]
+    except OSError:
+        return True
+    return not ages or min(ages) > max_age
+
+
+def job_steps(kind: str, msg: dict, *, lists_old=apt_lists_old) -> dict:
+    """{title, steps, env, timeout}. 틀리면 ValueError."""
+    sudo_apt = ["sudo", "-n"] + APT_ENV + ["apt-get"]
+    if kind == "sh":
+        cmd = msg.get("cmd")
+        if not isinstance(cmd, str) or not cmd.strip() or len(cmd) > 500 or "\x00" in cmd:
+            raise ValueError("명령이 비었거나 너무 길어요")
+        env = dict(os.environ, PYTHONUNBUFFERED="1", TERM="dumb")
+        vbin = venv_dir() / "bin"
+        if vbin.is_dir():
+            env["PATH"] = f"{vbin}:{env.get('PATH', '/usr/bin:/bin')}"
+            env["VIRTUAL_ENV"] = str(vbin.parent)
+        try:
+            timeout = max(5.0, min(float(msg.get("limit", 600)), 3600.0))       # 초 (최대 1시간)
+        except (TypeError, ValueError):
+            timeout = 600.0
+        title = msg.get("title")                                                # 작업 이름 (없으면 명령)
+        if not isinstance(title, str) or not title.strip():
+            title = cmd
+        return {"title": title.strip()[:40], "steps": [["bash", "-lc", cmd]], "env": env, "timeout": timeout}
+    if kind == "apt":
+        act = msg.get("action")
+        update = sudo_apt + APT_LOCK + ["update"]
+        if act == "update":
+            title, steps = "apt update", [update]
+        elif act == "upgrade":
+            title, steps = "시스템 업그레이드", [update, sudo_apt + APT_OPTS + ["full-upgrade"]]
+        elif act == "autoremove":
+            title, steps = "안 쓰는 패키지 정리", [sudo_apt + APT_OPTS + ["autoremove", "--purge"]]
+        elif act == "fix":
+            title = "설치 고치기"
+            steps = [["sudo", "-n"] + APT_ENV + ["dpkg", "--configure", "-a"], sudo_apt + APT_OPTS + ["-f", "install"]]
+        elif act in ("install", "remove"):
+            pkgs = _names(msg.get("pkgs"), APT_RE)
+            steps = [update] if act == "install" and lists_old() else []
+            steps.append(sudo_apt + APT_OPTS + [act] + pkgs)
+            title = ("설치 " if act == "install" else "지우기 ") + " ".join(pkgs)
+        else:
+            raise ValueError("apt: update·upgrade·autoremove·fix·install·remove 중 하나예요")
+        return {"title": title[:40], "steps": steps, "env": None, "timeout": 3600.0}
+    if kind == "pip":
+        act = msg.get("action")
+        venv = venv_dir()
+        pip = [str(venv / "bin" / "python"), "-m", "pip", "--disable-pip-version-check"]
+        steps = []
+        if not (venv / "bin" / "python").exists():
+            steps.append([sys.executable, "-m", "venv", "--system-site-packages", str(venv)])
+        if act == "install":
+            pkgs = _names(msg.get("pkgs"), PIP_RE)
+            steps.append(pip + ["install", "--progress-bar", "off", "--no-input"] + pkgs)
+            title = "pip " + " ".join(pkgs)
+        elif act == "uninstall":
+            pkgs = _names(msg.get("pkgs"), PIP_RE)
+            steps.append(pip + ["uninstall", "-y"] + pkgs)
+            title = "pip 지우기 " + " ".join(pkgs)
+        elif act == "upgrade_pip":
+            steps.append(pip + ["install", "--upgrade", "--progress-bar", "off", "--no-input", "pip"])
+            title = "pip 업그레이드"
+        else:
+            raise ValueError("pip: install·uninstall·upgrade_pip 중 하나예요")
+        return {"title": title[:40], "steps": steps, "env": dict(os.environ, PIP_NO_INPUT="1"), "timeout": 1800.0}
+    raise ValueError(f"모르는 작업: {kind}")
+
+
+def _installed(run, names: list) -> dict:
+    if not names:
+        return {}
+    code, out, _ = run(["dpkg-query", "-W", "-f=${Package}\t${Status}\t${Version}\n"] + names, 10.0)
+    got = {}
+    for line in out.splitlines():
+        p = line.split("\t")
+        if len(p) == 3 and p[1].endswith(" installed"):
+            got[p[0]] = p[2]
+    return got
+
+
+def apt_search(run, q, names=None) -> tuple:
+    """찾기 (q) 또는 정해 둔 이름들(names)의 설치 상태. items: [이름, 설명, 설치된 버전 또는 ""]."""
+    if names is not None:
+        try:
+            names = _names(names, APT_RE, 60)
+        except ValueError as e:
+            return None, str(e)
+        inst = _installed(run, names)
+        return {"items": [[n, "", inst.get(n, "")] for n in names], "total": len(names)}, None
+    q = str(q or "").strip().lower()
+    if not re.match(r"^[a-z0-9+.\-]{2,40}$", q):
+        return None, "찾을 말은 영문 소문자·숫자 2~40자예요"
+    code, out, err = run(["apt-cache", "search", "--names-only", q], 20.0)
+    if code != 0:
+        return None, (err or "찾지 못했어요")[-80:]
+    items = []
+    for line in out.splitlines():
+        name, _, desc = line.partition(" - ")
+        if name.strip():
+            items.append([name.strip(), desc.strip()[:60]])
+    total = len(items)
+    items.sort(key=lambda x: (x[0] != q, not x[0].startswith(q), len(x[0]), x[0]))
+    items = items[:60]
+    inst = _installed(run, [x[0] for x in items])
+    return {"items": [[n, d, inst.get(n, "")] for n, d in items], "total": total}, None
+
+
+def apt_upgradable(run, lists_old=apt_lists_old) -> tuple:
+    code, out, err = run(["apt", "list", "--upgradable"], 30.0)
+    if code != 0:
+        return None, (err or "목록을 못 읽었어요")[-80:]
+    names = [line.split("/", 1)[0] for line in out.splitlines() if "/" in line and "upgradable" in line]
+    return {"count": len(names), "names": names[:60], "old": lists_old()}, None
+
+
+def pip_list(run) -> tuple:
+    py = venv_dir() / "bin" / "python"
+    if not py.exists():
+        return {"venv": False, "path": str(venv_dir()), "items": []}, None
+    code, out, err = run([str(py), "-m", "pip", "--disable-pip-version-check", "list", "--format=json",
+                          "--local"], 30.0)
+    if code != 0:
+        return None, (err or "pip을 못 읽었어요")[-80:]
+    try:
+        items = [[d["name"], d["version"]] for d in json.loads(out or "[]")]
+    except (ValueError, KeyError, TypeError):
+        items = []
+    return {"venv": True, "path": str(venv_dir()), "items": items[:200]}, None
+
+
+def svc_list(run) -> tuple:
+    code, out, err = run(["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--no-pager",
+                          "--plain"], 15.0)
+    if code != 0 and not out:
+        return None, (err or "systemctl을 못 읽었어요")[-80:]
+    units: dict = {}
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 4 or not parts[0].endswith(".service") or parts[1] == "not-found":
+            continue
+        units[parts[0]] = [parts[0], parts[2], parts[3], "", (parts[4] if len(parts) > 4 else "")[:50]]
+    code, out, _ = run(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager"], 15.0)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].endswith(".service"):
+            continue
+        if parts[0] in units:
+            units[parts[0]][3] = parts[1]
+        elif "@" not in parts[0] and parts[1] in ("enabled", "disabled"):
+            units[parts[0]] = [parts[0], "inactive", "dead", parts[1], ""]
+    rank = {"failed": 0, "active": 1, "activating": 1, "deactivating": 1, "reloading": 1}
+
+    def key(u):
+        return (rank.get(u[1], 2), 0 if u[3] == "enabled" else 1, u[0])
+    lst = sorted(units.values(), key=key)
+    return {"units": lst[:200], "failed": sum(1 for u in lst if u[1] == "failed")}, None
+
+
+def journal(run, args: list, n: int = 80) -> list:
+    argv = ["journalctl", "--no-pager", "-q", "-o", "short-iso", "-n", str(max(5, min(int(n), 300)))] + args
+    code, out, err = run(argv, 20.0)
+    blob = (out + err).lower()
+    if code != 0 or "insufficient permissions" in blob or "not seeing messages" in blob:
+        code2, out2, _ = run(["sudo", "-n"] + argv, 20.0)
+        if code2 == 0:
+            out = out2
+    return [line[:240] for line in out.splitlines() if line.strip() and not line.startswith("-- ")]
+
+
+def svc_info(run, unit) -> tuple:
+    unit = str(unit)
+    if not UNIT_RE.match(unit):
+        return None, "서비스 이름이 잘못됐어요"
+    code, out, err = run(["systemctl", "show", unit, "--no-pager", "-p",
+                          "Id,Description,ActiveState,SubState,UnitFileState,MainPID,ActiveEnterTimestamp,"
+                          "MemoryCurrent,NRestarts,FragmentPath"], 10.0)
+    if code != 0:
+        return None, (err or "못 읽었어요")[-80:]
+    d = {}
+    for line in out.splitlines():
+        k, _, val = line.partition("=")
+        d[k] = val
+    mem = d.get("MemoryCurrent", "")
+    return {"unit": unit, "desc": d.get("Description", "")[:80], "active": d.get("ActiveState", ""),
+            "sub": d.get("SubState", ""), "enabled": d.get("UnitFileState", ""), "pid": d.get("MainPID", "0"),
+            "since": d.get("ActiveEnterTimestamp", "")[:30], "mem": int(mem) if mem.isdigit() else None,
+            "restarts": d.get("NRestarts", ""), "path": d.get("FragmentPath", "")[:80],
+            "protected": unit in PROTECTED_UNITS, "log": journal(run, ["-u", unit], 25)}, None
+
+
+def _last_err(err: str, out: str = "") -> str:
+    e = (err or out or "").strip()
+    if "password is required" in e or "terminal is required" in e:
+        return SUDO_HINT
+    return e.splitlines()[-1][-80:] if e else "실패했어요"
+
+
+def svc_do(run, unit, action) -> tuple:
+    unit = str(unit)
+    if not UNIT_RE.match(unit):
+        return None, "서비스 이름이 잘못됐어요"
+    if action not in SVC_ACTIONS:
+        return None, "start·stop·restart·enable·disable 중 하나예요"
+    if unit in PROTECTED_UNITS and action in ("stop", "disable", "restart"):
+        return None, "이 서비스를 멈추면 제로가 망가지거나 연결이 끊겨서 여기서는 못 해요"
+    code, out, err = run(["sudo", "-n", "systemctl", action, unit], 60.0)
+    if code != 0:
+        return None, _last_err(err, out)
+    return svc_info(run, unit)
+
+
+def key_blob_ok(kind: str, b64: str) -> bool:
+    """공개 열쇠 base64 안의 첫 칸이 열쇠 종류와 같은지 (SSH 형식: 길이 4바이트 + 이름)."""
+    try:
+        raw = base64.b64decode(b64.encode(), validate=True)
+    except (ValueError, TypeError):
+        return False
+    if len(raw) < 20:
+        return False
+    n = struct.unpack(">I", raw[:4])[0]
+    return raw[4:4 + n] == kind.encode()
+
+
+def key_fp(b64: str) -> str:
+    try:
+        raw = base64.b64decode(b64.encode(), validate=True)
+    except (ValueError, TypeError):
+        return ""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+
+
+def ssh_keys(home: Path) -> list:
+    out = []
+    for line in _read(str(home / ".ssh" / "authorized_keys")).splitlines():
+        m = SSHKEY_RE.match(line.strip())
+        if m:
+            out.append({"type": m.group(1), "comment": (m.group(3) or "").strip()[:40], "fp": key_fp(m.group(2))})
+    return out
+
+
+_LOGIN_RE = re.compile(r"^(\S+) \S+ \S+: (Accepted|Failed) (\S+) for (invalid user )?(\S+) from (\S+)")
+
+
+def ssh_info(run, home: Path) -> tuple:
+    active = run(["systemctl", "is-active", "ssh"], 5.0)[1].strip()
+    enabled = run(["systemctl", "is-enabled", "ssh"], 5.0)[1].strip()
+    fp = ""
+    for kt in ("ed25519", "ecdsa", "rsa"):
+        code, out, _ = run(["ssh-keygen", "-lf", f"/etc/ssh/ssh_host_{kt}_key.pub"], 5.0)
+        if code == 0 and len(out.split()) > 1:
+            fp = f"{out.split()[1]} ({kt.upper()})"
+            break
+    pw = None
+    code, out, _ = run(["sudo", "-n", "sshd", "-T"], 10.0)
+    if code == 0:
+        for line in out.splitlines():
+            if line.lower().startswith("passwordauthentication "):
+                pw = line.split()[1].lower() == "yes"
+    logins = []
+    for line in journal(run, LOG_WHAT["ssh"], 300):
+        m = _LOGIN_RE.match(line)
+        if m:
+            logins.append({"t": m.group(1)[:19], "ok": m.group(2) == "Accepted", "how": m.group(3)[:12],
+                           "user": m.group(5)[:20], "from": m.group(6)[:45]})
+    return {"active": active == "active", "enabled": enabled == "enabled", "state": active or "?",
+            "host_fp": fp, "pw": pw, "keys": ssh_keys(home), "logins": logins[-12:],
+            "failed": sum(1 for x in logins if not x["ok"]), "user": home.name}, None
+
+
+def ssh_set(run, home: Path, msg: dict) -> tuple:
+    if "on" in msg:
+        on = bool(msg.get("on"))
+        code, out, err = run(["sudo", "-n", "systemctl", "enable" if on else "disable", "--now", "ssh"], 30.0)
+        if code != 0:
+            return None, _last_err(err, out)
+    if "pw" in msg:
+        pw = bool(msg.get("pw"))
+        if not pw and not ssh_keys(home):
+            return None, "SSH 열쇠가 하나도 없어서 비밀번호 로그인을 끌 수 없어요"
+        if pw:
+            code, out, err = run(["sudo", "-n", "rm", "-f", SSHD_DROPIN], 10.0)
+        else:
+            code, out, err = run(["sudo", "-n", "sh", "-c", "printf '%s\\n' '# SOUND CLOCK: password login off' "
+                                  "'PasswordAuthentication no' 'KbdInteractiveAuthentication no' > " + SSHD_DROPIN],
+                                 10.0)
+        if code != 0:
+            return None, _last_err(err, out)
+        code, out, err = run(["sudo", "-n", "sshd", "-t"], 10.0)
+        if code != 0:
+            run(["sudo", "-n", "rm", "-f", SSHD_DROPIN], 10.0)
+            return None, "SSH 설정 시험에 실패해서 되돌렸어요: " + _last_err(err, out)
+        run(["sudo", "-n", "systemctl", "reload", "ssh"], 15.0)
+    return ssh_info(run, home)
+
+
+def ssh_key_add(home: Path, key) -> tuple:
+    key = str(key or "").strip()
+    m = SSHKEY_RE.match(key)
+    if not m or not key_blob_ok(m.group(1), m.group(2)):
+        return None, "SSH 공개 열쇠 모양이 아니에요"
+    path = home / ".ssh" / "authorized_keys"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    old = _read(str(path))
+    if any(m.group(2) in line.split() for line in old.splitlines()):
+        return {"added": False, "fp": key_fp(m.group(2)), "keys": ssh_keys(home)}, None
+    with open(path, "a", encoding="utf-8") as f:
+        if old and not old.endswith("\n"):
+            f.write("\n")
+        f.write(key + "\n")
+    os.chmod(path, 0o600)
+    return {"added": True, "fp": key_fp(m.group(2)), "keys": ssh_keys(home)}, None
+
+
+def ssh_key_del(home: Path, fp) -> tuple:
+    path = home / ".ssh" / "authorized_keys"
+    keep, gone = [], 0
+    for line in _read(str(path)).splitlines():
+        m = SSHKEY_RE.match(line.strip())
+        if m and key_fp(m.group(2)) == fp:
+            gone += 1
+            continue
+        keep.append(line)
+    if not gone:
+        return None, "그 열쇠가 없어요"
+    tmp = path.with_name("authorized_keys.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(keep) + ("\n" if keep else ""))
+    os.replace(tmp, path)
+    return {"removed": gone, "keys": ssh_keys(home)}, None
+
+
+def _in_roots(path: Path, roots) -> bool:
+    try:
+        rp = path.resolve()
+    except OSError:
+        return False
+    for r in roots:
+        try:
+            rp.relative_to(Path(r).resolve())
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+def _abs(path, home: Path):
+    s = str(path or "")
+    if s == "~" or s.startswith("~/"):
+        s = str(home) + s[1:]
+    p = Path(s)
+    return p if p.is_absolute() else None
+
+
+def list_dir(path, home: Path) -> tuple:
+    p = _abs(path or "~", home)
+    if p is None:
+        return None, "절대 경로를 써요"
+    ents = []
+    try:
+        with os.scandir(p) as it:
+            for e in it:
+                try:
+                    isdir = e.is_dir()
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                ents.append([e.name, isdir, 0 if isdir else st.st_size, int(st.st_mtime)])
+    except OSError as e:
+        return None, (e.strerror or "못 열었어요")[:60]
+    ents.sort(key=lambda x: (not x[1], x[0].startswith("."), x[0].lower()))
+    return {"path": str(p), "items": ents[:300], "total": len(ents)}, None
+
+
+def file_get(path, offset, n, home: Path) -> tuple:
+    p = _abs(path, home)
+    if p is None:
+        return None, "절대 경로를 써요"
+    try:
+        off = max(0, int(offset or 0))
+        size = p.stat().st_size
+        with open(p, "rb") as f:
+            f.seek(off)
+            data = f.read(max(1, min(int(n or CHUNK), CHUNK)))
+    except (OSError, ValueError, TypeError) as e:
+        return None, (getattr(e, "strerror", None) or "못 읽었어요")[:60]
+    return {"path": str(p), "size": size, "offset": off, "data": base64.b64encode(data).decode(),
+            "eof": off + len(data) >= size}, None
+
+
+def file_put(msg: dict, home: Path) -> tuple:
+    p = _abs(msg.get("path"), home)
+    if p is None or not _in_roots(p.parent, (home, "/tmp")):
+        return None, "보낼 수 있는 곳은 집 폴더와 /tmp예요"
+    part = p.with_name(p.name + ".part")
+    try:
+        off = int(msg.get("offset", 0))
+        data = base64.b64decode(str(msg.get("data") or "").encode(), validate=True)
+        if off + len(data) > MAX_PUT:
+            return None, "파일이 너무 커요 (16MB까지)"
+        if off == 0:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            os.close(os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+        elif not part.exists():
+            return None, "조각 순서가 맞지 않아요"
+        if part.stat().st_size != off:
+            return None, "조각 순서가 맞지 않아요"
+        with open(part, "ab") as f:
+            f.write(data)
+        if msg.get("final"):
+            h = hashlib.sha256()
+            with open(part, "rb") as f:
+                for blk in iter(lambda: f.read(65536), b""):
+                    h.update(blk)
+            sha = msg.get("sha")
+            if sha and h.hexdigest() != sha:
+                part.unlink()
+                return None, "받은 파일이 깨졌어요 (sha256)"
+            os.replace(part, p)
+            mode = msg.get("mode")
+            os.chmod(p, mode if mode in (0o600, 0o644, 0o700, 0o755) else 0o644)
+            return {"path": str(p), "size": p.stat().st_size, "done": True}, None
+        return {"path": str(p), "got": part.stat().st_size, "done": False}, None
+    except (OSError, ValueError, TypeError) as e:
+        return None, (getattr(e, "strerror", None) or str(e) or "못 썼어요")[:60]
+
+
+def camera_shot(run, w, h, path: str = "/tmp/soundclock-zero-cam.jpg") -> tuple:
+    try:
+        w = max(64, min(int(w), 2592))
+        h = max(48, min(int(h), 1944))
+    except (TypeError, ValueError):
+        w, h = 320, 240
+    for exe in ("rpicam-still", "libcamera-still"):
+        code, out, err = run([exe, "-n", "-t", "800", "--width", str(w), "--height", str(h), "-q", "80",
+                              "-o", path], 30.0)
+        if code == 127:
+            continue
+        if code != 0:
+            blob = (err + out).lower()
+            if "no cameras" in blob or "no camera" in blob:
+                return None, "카메라가 없어요 (선 방향·꽂힘 확인)"
+            return None, _last_err(err, out)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return None, "사진 파일이 없어요"
+        d = {"path": path, "size": size, "w": w, "h": h}
+        if size <= CAM_INLINE:
+            with open(path, "rb") as f:
+                d["data"] = base64.b64encode(f.read()).decode()
+        return d, None
+    return None, "rpicam-still이 없어요 (apt 패키지 rpicam-apps)"
+
+
+def file_sha(path) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except (OSError, TypeError):
+        return ""
+
+
+def about_info(run, store, sysinfo, jobs_running: int, me=None) -> tuple:
+    import platform
+    osr = {}
+    for line in _read(sysinfo.p("/etc/os-release")).splitlines():
+        k, _, val = line.partition("=")
+        osr[k] = val.strip().strip('"')
+    try:
+        du = shutil.disk_usage("/")
+        disk = [du.total, du.free]
+    except OSError:
+        disk = None
+    return {"ver": VERSION, "os": osr.get("PRETTY_NAME", "")[:60], "kernel": platform.release()[:40],
+            "py": platform.python_version(), "disk": disk, "rr": os.path.exists(sysinfo.p("/run/reboot-required")),
+            "sudo": run(["sudo", "-n", "true"], 5.0)[0] == 0, "admin": store.admin,
+            "venv": (venv_dir() / "bin" / "python").exists(), "jobs": jobs_running, "caps": list(CAPS),
+            "sha": file_sha(me) if me is not None else ""}, None
+
+
+# ── 자체 업데이트 안전장치 ──
+
+def _write_boot(f: Path, d: dict) -> None:
+    """통째로 바꾼다 (임시 파일 → os.replace): 읽는 쪽이나 전원이 꺼진 뒤에 반쯤 쓴 파일이 보이지 않게."""
+    tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def boot_guard(me: Path, folder: Path, execv=os.execv) -> bool:
+    """새 에이전트가 "잘 뜸" 전에 거듭 멈추면 (systemd가 다시 띄움) 예전 에이전트(.bak)로 되돌린다.
+    한 번 잘 뜬 버전은 되돌리지 않는다. 되돌렸으면 True (execv가 돌아오면)."""
+    f = folder / "boot.json"
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    if d.get("ver") != VERSION:
+        d = {"ver": VERSION, "fails": 0, "proven": False}
+    if not d.get("proven"):
+        if d.get("phase") == "starting":
+            d["fails"] = int(d.get("fails", 0)) + 1
+        bak = me.with_name(me.name + ".bak")
+        if d["fails"] >= BOOT_FAILS and bak.exists():
+            log.error("에이전트 %s가 시작하자마자 %d번 멈춰서 예전 에이전트로 되돌려요", VERSION, d["fails"])
+            os.replace(bak, me)
+            _write_boot(f, {"ver": "", "rolled_back": VERSION})
+            execv(sys.executable, [sys.executable, str(me)] + sys.argv[1:])
+            return True
+    d["phase"] = "starting"
+    _write_boot(f, d)
+    return False
+
+
+def boot_ok(folder: Path) -> None:
+    _write_boot(folder / "boot.json", {"ver": VERSION, "phase": "ok", "fails": 0, "proven": True})
+
+
+def boot_clean(folder: Path) -> None:
+    """멈추라고 해서 멈춤 (시작하다 멈춘 것으로 세지 않는다)."""
+    f = folder / "boot.json"
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(d, dict) and d.get("ver") == VERSION and d.get("phase") == "starting":
+        d["phase"] = "clean"
+        _write_boot(f, d)
+
+
+def self_test() -> int:
+    """자체 업데이트 전에 새 파일로 돌려 본다: 만들고, 소켓 열고, 몇 번 돌고, 닫는다."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        store = Store(Path(d))
+        agent = Agent(store, FakeGpio(), port=0, disco_port=0, bind="127.0.0.1",
+                      run=lambda argv, timeout=10.0: (127, "", ""), sysinfo=SysInfo(root=d), home=Path(d))
+        agent.open_sockets()
+        try:
+            for _ in range(3):
+                agent.step(0.01)
+            job_steps("sh", {"cmd": "true"})
+            req_sig("00" * 32, "00" * 16, "00" * 16, {"op": "ping", "id": 1})
+        finally:
+            agent.pins.close()
+            agent.close_sockets()
+    print(f"ok {VERSION}")
+    return 0
+
+
 # ── 연결 하나 ────────────────────────────────────────────────────────
 
 class Conn:
@@ -857,6 +1675,8 @@ class Conn:
         self.last_rx = now
         self.name = ""
         self.closing_at = None
+        self.pi_nonce = ""                     # 인증 때 Pi 4가 준 nonce (관리 요청 서명에 쓴다)
+        self.last_sig_id = 0                   # 서명된 요청 번호는 늘 커져야 한다
 
     def send(self, msg: dict) -> None:
         self.out += (json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -885,7 +1705,8 @@ class Conn:
 class Agent:
     def __init__(self, store: Store, gpio, *, port: int = PORT, disco_port: int = DISCO_PORT, bind: str = "",
                  run=run_cmd, sysinfo: SysInfo | None = None, clock=time.monotonic, locked=None,
-                 power=None):
+                 power=None, home: Path | None = None, popen=None, me: Path | None = None,
+                 boot_dir: Path | None = None):
         self.store, self.gpio = store, gpio
         self.port, self.disco_port, self.bind = port, disco_port, bind
         self.run = run
@@ -917,6 +1738,14 @@ class Agent:
         self.started = clock()
         self.model = self.sys.model()
         self.host = socket.gethostname()
+        self.home = Path(home) if home is not None else Path.home()
+        self.popen = popen
+        self.me = me                           # 이 에이전트 파일 (자체 업데이트)
+        self.boot_dir = boot_dir               # boot.json 폴더 (None이면 안전장치 없음)
+        self.boot_marked = False
+        self.jobs: dict = {}                   # jid → Job (넣은 차례)
+        self.job_n = 0
+        self.upd: dict | None = None           # 받는 중인 새 에이전트
 
     # 소켓
     def open_sockets(self) -> None:
@@ -1002,7 +1831,8 @@ class Agent:
     def hello(self, c: Conn) -> dict:
         return {"op": "hello", "app": "soundclock-zero", "v": 1, "ver": VERSION, "id": self.store.id,
                 "host": self.host, "model": self.model, "paired": self.store.paired, "nonce": c.nonce,
-                "gpio": bool(self.gpio.ok), "gpio_error": getattr(self.gpio, "error", "")}
+                "gpio": bool(self.gpio.ok), "gpio_error": getattr(self.gpio, "error", ""),
+                "caps": list(CAPS), "admin": self.store.admin}
 
     # 찾기
     def _disco(self, u) -> None:
@@ -1138,6 +1968,8 @@ class Agent:
             self._work(c, msg)
         elif op == "wifi_confirm":
             self._wifi_confirm(c, msg)
+        elif op in SIGNED_OPS:
+            self._admin(c, msg)
         elif op == "unpair":
             self.store.unpair()
             c.send({"op": "reply", "id": msg.get("id"), "ok": True})
@@ -1161,6 +1993,7 @@ class Agent:
             c.closing_at = self.clock() + 0.2
             return
         c.name = str(msg.get("name", ""))[:40]
+        c.pi_nonce = pi_nonce
         self._make_ctrl(c)
         c.send({"op": "welcome", "mac": welcome_mac(token, c.nonce, pi_nonce), "pins": self.pins.snapshot(),
                 "wifi_switch": self._switch_public()})
@@ -1192,6 +2025,7 @@ class Agent:
         self.pair_fail, self.lock_level = 0, 0
         self.store.pair(token, str(msg.get("name", ""))[:40])
         c.name = str(msg.get("name", ""))[:40]
+        c.pi_nonce = pi_nonce
         log.info("짝을 맺었어요: %s", c.name)
         self._make_ctrl(c)
         c.send({"op": "welcome", "paired": True, "mac": welcome_mac(token, c.nonce, pi_nonce),
@@ -1241,10 +2075,232 @@ class Agent:
             return self._wifi_connect(str(msg.get("ssid", "")), msg.get("password"))
         if op == "power":
             return self._power_req(str(msg.get("what", "")))
+        if op == "apt_search":
+            return apt_search(self.run, msg.get("q"), msg.get("names"))
+        if op == "apt_upgradable":
+            return apt_upgradable(self.run)
+        if op == "pip_list":
+            return pip_list(self.run)
+        if op == "svc_list":
+            return svc_list(self.run)
+        if op == "svc_info":
+            return svc_info(self.run, msg.get("unit"))
+        if op == "svc_do":
+            return svc_do(self.run, msg.get("unit"), msg.get("action"))
+        if op == "logs":
+            what = str(msg.get("what", "warn"))
+            if what == "unit":
+                unit = str(msg.get("unit", ""))
+                if not UNIT_RE.match(unit):
+                    return None, "서비스 이름이 잘못됐어요"
+                args = ["-u", unit]
+            elif what in LOG_WHAT:
+                args = LOG_WHAT[what]
+            else:
+                return None, "warn·all·kernel·agent·ssh·unit 중 하나예요"
+            try:
+                n = int(msg.get("n", 80))
+            except (TypeError, ValueError):
+                n = 80
+            return {"what": what, "lines": journal(self.run, args, n)}, None
+        if op == "ssh_info":
+            return ssh_info(self.run, self.home)
+        if op == "ssh_set":
+            return ssh_set(self.run, self.home, msg)
+        if op == "ssh_key_add":
+            return ssh_key_add(self.home, msg.get("key"))
+        if op == "ssh_key_del":
+            return ssh_key_del(self.home, msg.get("fp"))
+        if op == "ls":
+            return list_dir(msg.get("path"), self.home)
+        if op == "file_get":
+            return file_get(msg.get("path"), msg.get("offset", 0), msg.get("n", CHUNK), self.home)
+        if op == "camera":
+            return camera_shot(self.run, msg.get("w", 320), msg.get("h", 240))
+        if op == "about":
+            return about_info(self.run, self.store, self.sys, self._running(), self.me)
+        if op == "update_commit":
+            return self._update_commit()
         return None, "모르는 명령"
+
+    # ── 관리 (2.0) ──
+    def _signed(self, c: Conn, msg: dict) -> str:
+        """서명이 맞으면 "", 아니면 까닭."""
+        rid = msg.get("id")
+        sig = msg.get("sig")
+        token = self.store.token
+        if not token or not c.pi_nonce:
+            return "서명할 열쇠가 없어요"
+        if not isinstance(rid, int) or isinstance(rid, bool) or rid <= c.last_sig_id:
+            return "요청 번호가 이상해요 (다시 보낸 요청?)"
+        if not isinstance(sig, str) or not hmac.compare_digest(sig, req_sig(token, c.nonce, c.pi_nonce, msg)):
+            return "서명이 맞지 않아요"
+        c.last_sig_id = rid
+        return ""
+
+    def _admin(self, c: Conn, msg: dict) -> None:
+        op, rid = msg.get("op"), msg.get("id")
+        why = self._signed(c, msg)
+        if why:
+            log.warning("서명이 맞지 않는 요청을 버렸어요: %s (%s)", op, c.peer())
+            c.send({"op": "reply", "id": rid, "ok": False, "error": why})
+            return
+        if op in ADMIN_OPS and not self.store.admin:
+            c.send({"op": "reply", "id": rid, "ok": False, "error": ADMIN_OFF})
+            return
+        if op not in QUICK_OPS:
+            self._work(c, msg)
+            return
+        try:
+            data, err = self._quick(msg)
+        except Exception as e:                   # 요청 하나가 에이전트를 멈추지 않게
+            data, err = None, f"{type(e).__name__}: {e}"[:80]
+        if err is None:
+            c.send({"op": "reply", "id": rid, "ok": True, "data": data})
+        else:
+            c.send({"op": "reply", "id": rid, "ok": False, "error": err})
+
+    def _running(self) -> int:
+        return sum(1 for j in self.jobs.values() if j.state == "running")
+
+    def _quick(self, msg: dict) -> tuple:
+        """주 루프에서 바로 하는 요청 (짧다)."""
+        op = msg.get("op")
+        if op == "job_start":
+            return self._job_start(msg)
+        if op == "job_list":
+            return {"jobs": [j.brief() for j in reversed(list(self.jobs.values()))]}, None
+        if op in ("job_poll", "job_cancel"):
+            j = self.jobs.get(str(msg.get("jid", "")))
+            if j is None:
+                return None, "그 작업이 없어요 (에이전트가 다시 시작했나요?)"
+            if op == "job_cancel":
+                j.cancel()
+                return {"jid": j.jid, "state": j.state}, None
+            try:
+                since = int(msg.get("since", 0) or 0)
+            except (TypeError, ValueError):
+                since = 0
+            return j.poll(since), None
+        if op == "speed":
+            try:
+                n = max(0, min(int(msg.get("down", 0) or 0), CHUNK))
+            except (TypeError, ValueError):
+                n = 0
+            return {"down": base64.b64encode(os.urandom(n)).decode(), "up": len(str(msg.get("up") or ""))}, None
+        if op == "file_put":
+            return file_put(msg, self.home)
+        if op == "update_begin":
+            return self._update_begin(msg)
+        if op == "update_chunk":
+            return self._update_chunk(msg)
+        return None, "모르는 명령"
+
+    def _job_start(self, msg: dict) -> tuple:
+        kind = str(msg.get("kind", ""))
+        running = [j for j in self.jobs.values() if j.state == "running"]
+        if len(running) >= MAX_JOBS:
+            return None, f"작업이 이미 {len(running)}개 돌고 있어요"
+        if kind in ("apt", "pip") and any(j.kind == kind for j in running):
+            return None, f"{kind} 작업이 이미 돌고 있어요"
+        if self.upd is not None:
+            return None, "에이전트를 업데이트하는 중이에요"
+        try:
+            spec = job_steps(kind, msg)
+        except ValueError as e:
+            return None, str(e)
+        self.job_n += 1
+        jid = f"j{self.job_n}"
+        j = Job(jid, kind, spec["title"], spec["steps"], popen=self.popen, clock=self.clock, env=spec["env"],
+                timeout=spec["timeout"])
+        self.jobs[jid] = j
+        done = [k for k, x in self.jobs.items() if x.state != "running"]
+        while len(self.jobs) > KEEP_JOBS and done:
+            self.jobs.pop(done.pop(0))
+
+        def go():
+            j.run()
+            log.info("작업 %s 끝: %s (%s)", jid, j.title, j.state)
+            self.post(lambda: self.to_ctrl({"op": "job_done", **j.brief()}))
+        threading.Thread(target=go, name=f"zero-job-{jid}", daemon=True).start()
+        log.info("작업 %s 시작: %s", jid, j.title)
+        return {"jid": jid, "title": j.title}, None
+
+    # 자체 업데이트: begin(크기·sha256) → chunk(조각들) → commit(시험해 보고 바꾸고 다시 시작)
+    def _update_begin(self, msg: dict) -> tuple:
+        if self.me is None:
+            return None, "에이전트 파일 자리를 몰라요"
+        if self._running():
+            return None, "돌고 있는 작업이 끝난 뒤에 해요"
+        size, sha = msg.get("size"), msg.get("sha")
+        if not isinstance(size, int) or isinstance(size, bool) or not 1000 <= size <= MAX_AGENT_SIZE:
+            return None, "파일 크기가 이상해요"
+        if not isinstance(sha, str) or not re.match(r"^[0-9a-f]{64}$", sha):
+            return None, "sha256이 이상해요"
+        new = self.me.with_name(self.me.name + ".new")
+        os.close(os.open(str(new), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+        self.upd = {"path": new, "size": size, "sha": sha, "got": 0}
+        return {"chunk": CHUNK, "from": VERSION}, None
+
+    def _update_chunk(self, msg: dict) -> tuple:
+        u = self.upd
+        if u is None:
+            return None, "업데이트를 먼저 시작해요"
+        if msg.get("offset") != u["got"]:
+            return None, "조각 순서가 맞지 않아요"
+        try:
+            data = base64.b64decode(str(msg.get("data") or "").encode(), validate=True)
+        except ValueError:
+            return None, "조각이 깨졌어요"
+        if not data or u["got"] + len(data) > u["size"]:
+            return None, "크기가 맞지 않아요"
+        with open(u["path"], "ab") as f:
+            f.write(data)
+        u["got"] += len(data)
+        return {"got": u["got"]}, None
+
+    def _update_commit(self) -> tuple:
+        """일꾼 스레드에서: 받은 파일을 확인하고, --self-test로 돌려 보고, 바꾸고, 다시 시작한다."""
+        u = self.upd
+        if u is None or self.me is None:
+            return None, "받은 새 에이전트가 없어요"
+        path = u["path"]
+
+        def fail(why: str) -> tuple:
+            self.upd = None
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return None, why
+        if u["got"] != u["size"]:
+            return fail("덜 받았어요")
+        h = hashlib.sha256(path.read_bytes()).hexdigest()
+        if h != u["sha"]:
+            return fail("받은 파일이 깨졌어요 (sha256)")
+        code, out, err = self.run([sys.executable, str(path), "--self-test"], 60.0)
+        if code != 0 or not out.strip().startswith("ok"):
+            tail = (err or out).strip().splitlines()[-1:] or [f"코드 {code}"]
+            return fail("새 에이전트가 시험에서 멈췄어요: " + tail[0][-60:])
+        new_ver = (out.split()[1:2] or ["?"])[0][:20]
+        bak = self.me.with_name(self.me.name + ".bak")
+        try:
+            shutil.copy2(self.me, bak)
+            os.chmod(path, 0o755)
+            os.replace(path, self.me)
+        except OSError as e:
+            return fail(f"바꾸지 못했어요: {e.strerror or e}"[:80])
+        self.upd = None
+        if self.boot_dir is not None:
+            _write_boot(self.boot_dir / "boot.json", {"ver": "", "phase": "new", "from": VERSION})
+        log.info("에이전트를 %s → %s로 바꿨어요. 다시 시작해요", VERSION, new_ver)
+        self.post(lambda: threading.Timer(0.8, self.restart).start())
+        return {"from": VERSION, "to": new_ver}, None
 
     # 전원
     def _power_req(self, what: str) -> tuple:
+        if what in ("restart", "reboot", "poweroff") and self._running():
+            return None, "제로 작업이 돌고 있어요. 끝나거나 멈춘 뒤에 해요"
         if what == "restart":
             self.post(lambda: threading.Timer(0.5, self.restart).start())
             return {"what": what}, None
@@ -1352,7 +2408,8 @@ class Agent:
         self.ctrl.send({"op": "status", "temp": self.sys.temp(), "cpu": self.sys.cpu(), "mem": self.sys.mem(),
                         "up": self.sys.uptime(), "load": self.sys.load(), "throttled": self.sys.get_throttled(now),
                         "wifi": wifi, "ips": ips, "gpio": bool(self.gpio.ok),
-                        "wifi_switch": self._switch_public()})
+                        "wifi_switch": self._switch_public(), "jobs": self._running(),
+                        "rr": os.path.exists(self.sys.p("/run/reboot-required"))})
 
     def _refresh_net(self) -> None:
         def job():
@@ -1416,6 +2473,9 @@ class Agent:
         sw = self.wifi_switch
         if sw is not None and sw["state"] == "testing" and now >= sw["deadline"]:
             self._rollback()
+        if self.boot_dir is not None and not self.boot_marked and now - self.started >= BOOT_OK_S:
+            self.boot_marked = True
+            boot_ok(self.boot_dir)
         if self.ctrl is None and self.lost_at is not None and now - self.lost_at >= GRACE_S:
             self.lost_at = None
             if self.on_disconnect == "off":
@@ -1442,10 +2502,17 @@ class Agent:
                  self.disco_port, "gpiozero" if self.gpio.ok else f"없음 ({self.gpio.error})")
         if not self.store.paired:
             log.info("아직 Pi 4와 짝이 없어요. 짝 맺기 코드: %s", self.store.code)
+        clean = False
         try:
             while not self.stop_evt.is_set():
                 self.step()
+            clean = True
         finally:
+            for j in self.jobs.values():
+                if j.state == "running":
+                    j.cancel()
+            if clean and self.boot_dir is not None:
+                boot_clean(self.boot_dir)
             for c in list(self.conns):
                 c.send({"op": "bye", "why": "shutdown"})
                 c.flush()
@@ -1459,10 +2526,14 @@ def main(argv=None) -> int:
     ap.add_argument("--new-code", action="store_true", help="코드 새로 만들기")
     ap.add_argument("--unpair", action="store_true", help="짝 풀기")
     ap.add_argument("--fake", action="store_true", help="GPIO 없이 시험")
+    ap.add_argument("--admin", choices=("on", "off"), help="관리 기능 (설치·명령·서비스·SSH·파일·업데이트) 켜고 끄기")
+    ap.add_argument("--self-test", action="store_true", help="이 파일이 제대로 도는지만 보고 끝내기")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--dir", default=None, help="설정 폴더 (기본 ~/.config/soundclock-zero)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
     store = Store(Path(args.dir) if args.dir else default_dir())
@@ -1472,11 +2543,19 @@ def main(argv=None) -> int:
     if args.new_code:
         store.renew_code()
         print("코드를 새로 만들었어요.")
-    if args.show_code or args.unpair or args.new_code:
+    if args.admin:
+        store.set_admin(args.admin == "on")
+        print("관리 기능: " + ("켬" if store.admin else "끔 (읽기만 돼요)"))
+        print("에이전트를 다시 시작하면 바로 적용돼요: sudo systemctl restart soundclock-zero")
+    if args.show_code or args.unpair or args.new_code or args.admin:
         print(f"짝 맺기 코드: {store.code}")
         print("짝: " + (f"맺음 ({store.data.get('paired_with') or 'Pi 4'})" if store.paired else "없음"))
         return 0
-    agent = Agent(store, FakeGpio() if args.fake else Gpio(), port=args.port)
+    me = Path(__file__).resolve()
+    boot_dir = None if args.fake else store.folder
+    if boot_dir is not None:
+        boot_guard(me, boot_dir)
+    agent = Agent(store, FakeGpio() if args.fake else Gpio(), port=args.port, me=me, boot_dir=boot_dir)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: agent.stop_evt.set())
     try:

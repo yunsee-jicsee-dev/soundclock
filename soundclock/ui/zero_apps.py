@@ -24,6 +24,14 @@ def _on_off(on: bool, lang: str) -> str:
     return KO_ZH(lang, "켬", "开") if on else KO_ZH(lang, "끔", "关")
 
 
+def rate_text(bps) -> str:
+    """바이트/초 → 850KB/s · 1.2MB/s."""
+    b = float(bps or 0)
+    if b >= 1 << 20:
+        return f"{b / (1 << 20):.1f}MB/s"
+    return f"{b / 1024:.0f}KB/s"
+
+
 def short_model(model: str) -> str:
     return (model or "").replace("Raspberry Pi ", "").replace(" Rev ", " r")[:22]
 
@@ -187,6 +195,7 @@ class ZConnectApp(ListScreen):
         if net is not None and net.hijack:
             out.append(("fix", Row(KO_ZH(lang, "인터넷 길 되찾기", "恢复上网线路"), net.hijack.get("dev", ""),
                                    icon="nodes")))
+        out.append(("sshinst", Row(KO_ZH(lang, "SSH로 설치 · 업데이트", "通过 SSH 安装 · 更新"), icon="lock", more=True)))
         if z.paired:
             out.append(("unpair", Row(KO_ZH(lang, "짝 풀기", "解除配对"), z.store.hostname[:12], icon="key")))
         out.append(("help", Row(KO_ZH(lang, "도움말", "帮助"), icon="info", more=True)))
@@ -240,6 +249,9 @@ class ZConnectApp(ListScreen):
                 yes, yes=KO_ZH(lang, "풀기", "解除"), danger=True))
         if key == "help":
             return Outcome(push=ZHelpScreen(self.core, self.fonts, self.svc))
+        if key == "sshinst":
+            from .zero_admin_apps import SshWizard
+            return Outcome(push=SshWizard(self.core, self.fonts, self.svc))
         return None
 
     def _net_done(self, title):
@@ -530,6 +542,10 @@ class ZStatusApp(ZeroScreen):
         up = st.get("up")
         rows.append((KO_ZH(lang, "켜진 지", "运行"), fmt.dur(up, lang) if isinstance(up, (int, float)) else "-"))
         rows.append((KO_ZH(lang, "전원", "电源"), throttle_text(st.get("throttled"), lang)))
+        if st.get("jobs"):
+            rows.append((KO_ZH(lang, "작업", "任务"), KO_ZH(lang, f"{st['jobs']}개 도는 중", f"{st['jobs']} 个运行中")))
+        if st.get("rr"):
+            rows.append((KO_ZH(lang, "업데이트", "更新"), KO_ZH(lang, "다시 켜야 해요", "需要重启")))
         wifi = st.get("wifi")
         if isinstance(wifi, dict):
             rows.append(("Wi-Fi", f"{wifi.get('ssid', '')[:12]} {wifi.get('dbm', '')}dBm"))
@@ -826,6 +842,7 @@ class ZNetApp(ListScreen):
         self.info: dict | None = None
         self.err = ""
         self.at = -99.0
+        self.speed = ""
 
     def _load(self, v) -> None:
         z = self.zero
@@ -872,12 +889,31 @@ class ZNetApp(ListScreen):
         if routes:
             out.append(("route", Row(KO_ZH(lang, "인터넷 길", "上网线路"), str(routes[0].get("dev", ""))[:12],
                                      icon="nodes")))
+        if z is not None and z.has("speed"):
+            out.append(("speed", Row(KO_ZH(lang, "연결 속도 재기", "测量连接速度"), self.speed, icon="bolt")))
         if self.err:
             out.append(("err", Row(self.err[:24], dim=True)))
         out.append(("reload", Row(KO_ZH(lang, "다시 읽기", "刷新"), icon="nodes")))
         return out
 
+    def _speed(self, v):
+        z = self.zero
+        title = KO_ZH(v.lang, "연결 속도", "连接速度")
+
+        def done(ok, data, v2):
+            if not ok or not isinstance(data, dict):
+                return Outcome(toast=(title, msg(str(data), v2.lang)[:60]))
+            self.speed = f"{data.get('rtt_ms', 0):.0f}ms · {rate_text(data.get('down', 0))}"
+            return Outcome(toast=(title, KO_ZH(v2.lang, f"왕복 {data.get('rtt_ms', 0):.1f}ms · 받기 {rate_text(data.get('down', 0))}"
+                                                        f" · 보내기 {rate_text(data.get('up', 0))}",
+                                               f"往返 {data.get('rtt_ms', 0):.1f}ms · 下行 {rate_text(data.get('down', 0))}"
+                                               f" · 上行 {rate_text(data.get('up', 0))}")))
+        self.jobs.start(z.speed_test, KO_ZH(v.lang, "재는 중…", "测量中…"), done)
+
     def pick(self, key, v):
+        if key == "speed":
+            self._speed(v)
+            return None
         if key == "wifi":
             return Outcome(push=ZWifiScreen(self.core, self.fonts, self.svc))
         if key == "reload":

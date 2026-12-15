@@ -166,6 +166,17 @@ def _open_gpio(cfg, state, no_gpio: bool, holder, zero=None):
         return None
 
 
+def _open_mqtt(state, hub, zero, net):
+    """MQTT · Home Assistant 다리 (꺼 두면 붙지 않고 기다린다)."""
+    try:
+        from .iot.hass import HassBridge
+        from .iot.store import MqttStore
+        return HassBridge(MqttStore(), hub=hub, zero=zero, net=net, lang=lambda: state.language)
+    except Exception as e:
+        log.warning("MQTT를 준비하지 못했어요: %s", e)
+        return None
+
+
 def _open_ctl(app):
     from .cli import ctl_handler
     from .ctl import CtlServer, socket_path
@@ -197,8 +208,9 @@ def run_app(args, cfg, core) -> int:
     zero = _open_zero(state)
     net = _open_net()
     hub = _open_gpio(cfg, state, args.no_gpio, holder, zero)
+    mqtt = _open_mqtt(state, hub, zero, net)
     app = App(cfg, state, state_path, display=display, audio=audio, keyboard=keyboard, vk=vk, notifier=notifier,
-              core=core, fonts=FontBank(FONTS_DIR), hub=hub, zero=zero, net=net)
+              core=core, fonts=FontBank(FONTS_DIR), hub=hub, zero=zero, net=net, mqtt=mqtt)
     holder["app"] = app
     app.start()
     ctl_server = _open_ctl(app)

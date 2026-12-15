@@ -11,6 +11,7 @@ FACES = {"nixie": "NixieOne-Regular.ttf", "ui": "Galmuri11.ttf", "small": "Galmu
          "ui_zh": "fusion-pixel-12px-proportional-zh_hans.ttf",
          "small_zh": "fusion-pixel-10px-proportional-zh_hans.ttf"}
 PIXEL_FACES = ("ui", "small", "ui_zh", "small_zh")          # 픽셀 글꼴: 안티에일리어싱 없이
+MASK_CAP = 6000            # 마스크 캐시 상한 (로그·작업 출력처럼 줄이 끝없이 바뀌어도 메모리가 늘지 않게)
 
 
 def missing_fonts(fonts_dir: Path) -> list[str]:
@@ -51,6 +52,9 @@ class FontBank:
             blur = np.asarray(img.filter(ImageFilter.GaussianBlur(glow)), dtype=np.float32) * 0.6
             arr = np.maximum(arr, blur.astype(np.uint8))
         arr = np.ascontiguousarray(arr)
+        if len(self._masks) >= MASK_CAP:
+            for k in list(self._masks)[:MASK_CAP // 2]:      # 오래된 절반을 버린다
+                del self._masks[k]
         self._masks[key] = arr
         return arr
 

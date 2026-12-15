@@ -30,8 +30,8 @@ def no_screen_errors(caplog):
 class ZRig:
     """App + 가짜 GPIO + 가짜 제로 + 가짜 네트워크."""
 
-    def __init__(self, tmp_path, *, paired=True, online=True, state=None):
-        cfg = Config()
+    def __init__(self, tmp_path, *, paired=True, online=True, state=None, cfg=None, mqtt=None):
+        cfg = cfg or Config()
         self.t = 0.0
         self.state = state or State.from_config(cfg)
         self.zero = DemoZero(PairStore(tmp_path / "zero.json"), online=online, paired=paired,
@@ -41,9 +41,11 @@ class ZRig:
         self.hub = GpioHub(cfg, self.state, backend=self.backend, stats_path=tmp_path / "ps.json",
                            log_dir=tmp_path / "log", pinctrl_runner=lambda: ({}, ""), read_temp=lambda: 40.0,
                            zero=self.zero)
+        self.mqtt = mqtt(self) if mqtt is not None else None       # (rig) → HassBridge
         self.app = App(cfg, self.state, tmp_path / "state.json", display=FakeDisplay(), audio=FakeAudio(),
                        keyboard=FakeKeyboard(), vk=FakeVK(), notifier=FakeNotifier(), core=load_core("numpy"),
-                       fonts=FontBank(FONTS), hub=self.hub, clock=lambda: self.t, zero=self.zero, net=self.net)
+                       fonts=FontBank(FONTS), hub=self.hub, clock=lambda: self.t, zero=self.zero, net=self.net,
+                       mqtt=self.mqtt)
         self.path = tmp_path / "state.json"
         self.toasts: list = []
         orig = self.app.screen.toast

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -23,6 +24,7 @@ from .userdefs import build_gpio
 
 TICK_S = 0.05
 SAVE_EVERY_S = 60.0
+log = logging.getLogger(__name__)
 
 
 class GpioHub:
@@ -48,6 +50,7 @@ class GpioHub:
             from ..zero.backend import RoutingBackend, ZeroBackend
             backend = RoutingBackend(backend, ZeroBackend(zero))
         self.triggers: deque = deque()            # 다른 스레드에서 온 연결 사건 ("zero:online", "usb:added" …)
+        self.calls: deque = deque()               # 다른 스레드에서 넘긴 일 fn(now) (MQTT 장면·동작·알림)
         self.stats = PinStats({p.name: p.mode for p in gcfg.pins})
         self.stats_path = Path(stats_path) if stats_path else default_stats_path()
         self.stats.load(self.stats_path)
@@ -137,6 +140,10 @@ class GpioHub:
         """연결 사건을 서비스 스레드로 ("zero:online", "usb:added", "wifi:down" …)."""
         self.triggers.append(key)
 
+    def post(self, fn: Callable[[float], None]) -> None:
+        """일 하나를 서비스 스레드로 (다음 tick에서 잠금 안에서 fn(now))."""
+        self.calls.append(fn)
+
     def is_lcd_scene(self, name: str) -> bool:
         return any(isinstance(d, dict) and d.get("name") == name for d in self.state.gpio_scenes) \
             and self.cfg.editable(f"scene:{name}")
@@ -181,6 +188,12 @@ class GpioHub:
         with self._lock:
             while self.triggers:
                 self.binds.fire(self.triggers.popleft(), now)
+            while self.calls:
+                fn = self.calls.popleft()
+                try:
+                    fn(now)
+                except Exception:                 # 넘겨받은 일 하나가 서비스를 멈추지 않게
+                    log.exception("넘겨받은 일 오류")
             self.gpio.tick(now)
             self.scenes.tick(now)
             self.fan.tick(now)

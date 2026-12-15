@@ -5,10 +5,14 @@
 #   bash install_zero.sh --usb      USB 케이블 연결(rpi-usb-gadget)도 켜기
 #   bash install_zero.sh --no-usb   USB 연결은 건드리지 않기
 #   bash install_zero.sh --yes      묻지 않고 기본값으로 (USB는 건드리지 않음, 다시 시작 안 함)
+#   bash install_zero.sh --no-admin 관리 기능(원격 설치·명령·서비스·SSH·파일·업데이트)을 끈 채로
 #
 # 부팅 파일(config.txt·cmdline.txt)은 절대 고치지 않는다. USB 연결은 Raspberry Pi 공식
 # rpi-usb-gadget 패키지가 있을 때만 켠다 (Raspberry Pi OS Trixie 2025-10 이후).
 set -euo pipefail
+
+# Pi 4 LCD의 "SSH로 설치"는 sudo 비밀번호를 SUDO_ASKPASS로 준다 (터미널이 없어서)
+if [ -n "${SUDO_ASKPASS:-}" ]; then sudo() { command sudo -A "$@"; }; fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT_SRC="$HERE/soundclock_zero.py"
@@ -17,13 +21,16 @@ UNIT=/etc/systemd/system/soundclock-zero.service
 SUDOERS=/etc/sudoers.d/soundclock-zero
 USB_MODE=ask
 YES=0
+ADMIN=keep
 
 for a in "$@"; do
   case "$a" in
     --usb) USB_MODE=on ;;
     --no-usb) USB_MODE=off ;;
     --yes|-y) YES=1 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    --no-admin) ADMIN=off ;;
+    --admin) ADMIN=on ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "모르는 옵션: $a" >&2; exit 2 ;;
   esac
 done
@@ -78,7 +85,12 @@ fi
 # 3) 에이전트 복사
 mkdir -p "$DEST"
 install -m 0755 "$AGENT_SRC" "$DEST/soundclock_zero.py"
+rm -f "$DEST/soundclock_zero.py.new"
 say "에이전트를 $DEST에 넣었어요"
+if [ "$ADMIN" != keep ]; then
+  "$PY" "$DEST/soundclock_zero.py" --admin "$ADMIN" >/dev/null
+  say "관리 기능: $( [ "$ADMIN" = on ] && echo 켬 || echo '끔 (읽기만)')"
+fi
 
 # 4) 끄기·다시 시작 권한 (LCD의 "제로 전원"용, 이 두 명령만)
 if ! sudo -n -l systemctl reboot >/dev/null 2>&1 || ! sudo -n -l systemctl poweroff >/dev/null 2>&1; then
@@ -99,6 +111,7 @@ cat >"$TMP" <<EOF
 Description=SOUND CLOCK Zero agent
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 User=$USER
@@ -155,6 +168,7 @@ echo
 echo "Pi 4 LCD에서: 메뉴 → 제로 → 제로 연결 → 찾기 · 짝 맺기 → 이 제로 고르기 → 코드 6자리"
 echo "코드를 다시 보려면:  python3 $DEST/soundclock_zero.py --show-code"
 echo "로그 보기:           journalctl -u soundclock-zero -f"
+echo "관리 기능 끄기:      python3 $DEST/soundclock_zero.py --admin off   (짝 맺기 코드 = 이 제로의 관리 비밀번호)"
 if [ "$REBOOT_NEEDED" = 1 ]; then
   echo
   echo "USB 연결은 다시 시작해야 켜져요."

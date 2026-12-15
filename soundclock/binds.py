@@ -6,13 +6,17 @@ config.toml의 [[bind]]와 LCD에서 만든 연결(상태 파일 binds)이 같�
 - on_minute(): 시각 연결과 매시 정각.
 - update_loud(): 큰 소리.
 어느 스레드에서 불러도 된다 (잠금 하나).
+
+끝이 있는 조건(오래 켜짐·온도·큰 소리·연결 끊김/붙음·알람/타이머 울림, 고르면 누름)은 조건이 끝날 때
+그 연결이 바꾼 핀을 원래 값으로 돌린다 (revert). 그사이 사람이나 다른 규칙이 그 핀을 바꿨으면 손대지 않고,
+같은 핀을 여러 연결이 잡고 있으면 마지막 연결이 끝날 때 돌린다.
 """
 from __future__ import annotations
 
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from .gpio.actions import Action, parse_action
@@ -29,6 +33,8 @@ LOUD_REST_S = 10.0
 TEMP_HYST = 2.0
 TEMP_EVERY_S = 2.0
 LONG_S = 1.0
+LOUD_END_S = 5.0          # 큰 소리 연결: 마지막 큰 소리 뒤 이만큼 조용하면 끝
+END_PREFIX = "end:"       # 시계가 알리는 끝 ("end:alarm", "end:timer")
 
 # 연결에서 생긴 핀 사건의 출처
 SOURCE_OF = {"note": "note", "melody": "melody", "clap": "clap", "knock": "knock", "morse": "morse",
@@ -40,6 +46,31 @@ LINK_EVENTS = {"zero": ("online", "offline"), "usb": ("added", "removed"), "lan"
 
 _NAME_RE = re.compile(r"^(zero\.)?[a-z][a-z0-9_]{0,15}$")
 _WORD_RE = re.compile(r"^[A-Z0-9]{1,16}$")
+
+
+def end_key(w: "When") -> str | None:
+    """이 조건이 끝났다고 알려 주는 사건 말. 따로 살펴서 끝을 아는 조건(오래 켜짐·온도·큰 소리)과
+    끝이 없는 조건은 None."""
+    if w.kind == "pin" and w.event in ("press", "long"):
+        return f"pin:{w.pin}:release"
+    if w.kind in LINK_EVENTS:
+        a, b = LINK_EVENTS[w.kind]
+        return f"{w.kind}:{b if w.arg == a else a}"
+    if w.kind in ("alarm", "timer"):
+        return END_PREFIX + w.kind
+    return None
+
+
+def has_end(w: "When") -> bool:
+    """조건이 '이어지다가 끝나는' 것인지 (되돌리기를 고를 수 있는지)."""
+    if w.kind == "pin":
+        return w.event in ("press", "long", "on_for", "off_for")
+    return w.kind in ("temp", "loud", "alarm", "timer") or w.kind in LINK_EVENTS
+
+
+def default_revert(w: "When") -> bool:
+    """기본은 끝나면 되돌리기. 누름·길게는 원래처럼 켜 둔다 (고르면 뗄 때 되돌리기)."""
+    return has_end(w) and not (w.kind == "pin" and w.event in ("press", "long"))
 
 
 def note_name(tok: str) -> str:
@@ -164,6 +195,7 @@ class Bind:
     enabled: bool = True
     origin: str = "lcd"          # lcd · config
     index: int = 0               # 그 목록에서 몇 번째
+    revert: bool | None = None   # 끝나면 되돌리기 (None = 조건 종류의 기본)
     last_fired: float | None = None     # monotonic
     last_wall: float | None = None
     last_error: str = ""
@@ -174,6 +206,17 @@ class Bind:
     @property
     def do_text(self) -> str:
         return ", ".join(str(a) for a in self.actions)
+
+    @property
+    def uid(self) -> str:
+        """다시 읽어도 같은 연결임을 알아보는 열쇠."""
+        return f"{self.origin}|{self.when.key}|{self.do_text}"
+
+    @property
+    def reverts(self) -> bool:
+        if not has_end(self.when):
+            return False
+        return default_revert(self.when) if self.revert is None else self.revert
 
 
 def _parse_one(raw, origin: str, index: int, allow_run: bool, warns: list[str]) -> Bind | None:
@@ -210,10 +253,14 @@ def _parse_one(raw, origin: str, index: int, allow_run: bool, warns: list[str]) 
     if not isinstance(en, bool):
         warns.append(f"{where}: enabled는 true/false라서 true를 써요.")
         en = True
+    rv = raw.get("revert")
+    if rv is not None and not isinstance(rv, bool):
+        warns.append(f"{where}: revert는 true/false라서 기본값을 써요.")
+        rv = None
     for key in raw:
-        if key not in ("when", "do", "label", "cooldown", "enabled"):
+        if key not in ("when", "do", "label", "cooldown", "enabled", "revert"):
             warns.append(f"{where}에 모르는 항목 '{key}'가 있어서 무시해요.")
-    return Bind(when, tuple(actions), label, float(cd), en, origin, index)
+    return Bind(when, tuple(actions), label, float(cd), en, origin, index, rv)
 
 
 def parse_binds(raw_list, origin: str, warns: list[str]) -> list[Bind]:
@@ -239,6 +286,14 @@ class _Held:
     long_done: bool = False
 
 
+@dataclass
+class _PinHold:
+    """연결들이 잡고 있는 핀 하나: 처음 잡기 전 값과, 잡은 연결들 (뒤가 마지막)."""
+    base: str                    # 되돌릴 값 말 ("off", "30%", "45deg" …)
+    base_text: str               # 그때 보이던 값 ("0", "30%" …)
+    stack: list = field(default_factory=list)   # (uid, 바꾼 뒤 보이는 값, 바꾼 뒤 값 말)
+
+
 class BindEngine:
     def __init__(self, runner, *, clock: Callable[[], float] = time.monotonic,
                  wall: Callable[[], float] = time.time, gpio=None,
@@ -259,32 +314,84 @@ class BindEngine:
         self._held: dict[str, _Held] = {}
         self._next_temp = 0.0
         self.temp: float | None = None
+        self._active: dict[str, Bind] = {}         # 조건이 이어지는 중인 되돌릴 연결 (uid → 연결)
+        self._holds: dict[str, _PinHold] = {}      # 핀 → 잡힌 상태
+        self._loud_at: dict[str, float] = {}       # uid → 마지막 큰 소리
 
     # ── 목록 ──
     def set_binds(self, config_raw=(), lcd_raw=()) -> list[str]:
         warns: list[str] = []
         binds = parse_binds(list(config_raw or ()), "config", warns) + parse_binds(list(lcd_raw or ()), "lcd", warns)
         with self._lock:
-            old = {(b.origin, b.when.key, b.do_text): b for b in self.binds}
-            for b in binds:                         # 다시 읽어도 마지막 실행 기록은 남긴다
-                prev = old.get((b.origin, b.when.key, b.do_text))
+            old = {b.uid: b for b in self.binds}
+            for b in binds:                         # 다시 읽어도 마지막 실행 기록과 조건 상태는 남긴다
+                prev = old.get(b.uid)
                 if prev is not None:
                     b.last_fired, b.last_wall, b.count = prev.last_fired, prev.last_wall, prev.count
+                    b._armed, b._mark = prev._armed, prev._mark
             self.binds = binds
+            by_uid = {b.uid: b for b in binds}
+            now = self.clock()
+            for uid, ab in list(self._active.items()):
+                nb = by_uid.get(uid)
+                if nb is None or not nb.enabled:
+                    self._end(ab, now)              # 지우거나 끈 연결이 잡고 있던 핀은 돌려놓는다
+                elif not nb.reverts:
+                    self._forget(uid)               # "그대로"로 바꿨으면 지금 값을 둔다
+                else:
+                    self._active[uid] = nb
         self.warnings = warns
         return warns
 
     def lcd_binds(self) -> list[Bind]:
         return [b for b in self.binds if b.origin == "lcd"]
 
+    def active(self, b: Bind) -> bool:
+        """조건이 이어지는 중이라 끝나면 되돌릴 연결인지 (목록 표시용)."""
+        return b.uid in self._active
+
     # ── 실행 ──
-    def _run(self, b: Bind, now: float, manual: bool = False) -> str | None:
+    def _touched(self, b: Bind) -> list[str]:
+        """되돌릴 수 있는 핀: gpio 동작(잠깐 켜기 빼고)과 장면의 핀."""
+        if self.gpio is None:
+            return []
+        out: list[str] = []
+        scenes = getattr(getattr(self.runner, "scenes", None), "scenes", {}) or {}
+        for a in b.actions:
+            if a.kind == "gpio":
+                name, _, value = a.arg.partition(":")
+                if not value.strip().lower().startswith("pulse"):
+                    out.append(name)
+            elif a.kind == "scene" and a.arg in scenes:
+                out += [pin for pin, _ in scenes[a.arg].pins]
+        return [n for n in dict.fromkeys(out) if n in getattr(self.gpio, "pins", {})]
+
+    def _run(self, b: Bind, now: float, manual: bool = False, hold: bool = False) -> str | None:
         source = SOURCE_OF.get(b.when.kind, "bind") if not manual else "lcd"
+        pins = self._touched(b) if (hold and b.reverts) else []
+        for pin in pins:                            # 바꾸기 전 값을 적어 둔다
+            cur = self.gpio.value(pin)
+            h = self._holds.get(pin)
+            if h is not None and h.stack and h.stack[-1][1] != cur:
+                h = None                            # 그사이 누가 바꿨다 → 지금 값이 새 기준
+            if h is None:
+                self._holds[pin] = _PinHold(self.gpio.state_value(pin), cur)
         errs = []
         for a in b.actions:
             err = self.runner.run(a, source, now, allow_run=b.origin == "config")
             if err:
                 errs.append(err)
+        if pins:
+            fades = getattr(getattr(self.runner, "scenes", None), "_fades", {}) or {}
+            for pin in pins:
+                if pin in fades:                    # 서서히 바뀌는 장면은 다 바뀐 뒤 값으로
+                    after = f"{round(fades[pin][1] * 100)}%"
+                    text = after
+                else:
+                    after, text = self.gpio.state_value(pin), self.gpio.value(pin)
+                h = self._holds[pin]
+                h.stack = [x for x in h.stack if x[0] != b.uid] + [(b.uid, text, after)]
+            self._active[b.uid] = b
         b.last_fired, b.last_wall = now, self.wall()
         b.count += 1
         b.last_error = errs[0] if errs else ""
@@ -294,6 +401,42 @@ class BindEngine:
             pass
         return b.last_error or None
 
+    def _forget(self, uid: str) -> None:
+        self._active.pop(uid, None)
+        self._loud_at.pop(uid, None)
+        for pin, h in list(self._holds.items()):
+            h.stack = [x for x in h.stack if x[0] != uid]
+            if not h.stack:
+                del self._holds[pin]
+
+    def _end(self, b: Bind, now: float) -> None:
+        """조건이 끝났다: 이 연결이 잡고 있던 핀을 돌려놓는다 (잠금 안에서)."""
+        uid = b.uid
+        if self._active.pop(uid, None) is None:
+            return
+        self._loud_at.pop(uid, None)
+        source = SOURCE_OF.get(b.when.kind, "bind")
+        for pin, h in list(self._holds.items()):
+            if not any(x[0] == uid for x in h.stack):
+                continue
+            top = h.stack[-1][1]
+            h.stack = [x for x in h.stack if x[0] != uid]
+            try:
+                cur = self.gpio.value(pin)
+            except KeyError:
+                del self._holds[pin]
+                continue
+            if cur != top:                          # 사람이나 다른 규칙이 바꿨다 → 그대로 둔다
+                del self._holds[pin]
+                continue
+            if h.stack:
+                want, want_text = h.stack[-1][2], h.stack[-1][1]
+            else:
+                want, want_text = h.base, h.base_text
+                del self._holds[pin]
+            if want_text != cur:
+                self.gpio.set(pin, want, source, now)
+
     def _ready(self, b: Bind, now: float) -> bool:
         if not b.enabled:
             return False
@@ -302,18 +445,24 @@ class BindEngine:
         return b.last_fired is None or now - b.last_fired >= b.cooldown
 
     def fire(self, trigger: str, now: float | None = None) -> int:
-        """trigger와 맞는 연결을 실행한다. 실행한 수를 돌려준다."""
+        """trigger와 맞는 연결을 실행한다. 실행한 수를 돌려준다.
+        이 사건이 어떤 조건의 끝이면 (예: net:online은 net:offline의 끝) 그 연결을 먼저 되돌린다."""
         now = self.clock() if now is None else now
         n = 0
         with self._lock:
+            for b in list(self._active.values()):
+                if end_key(b.when) == trigger:
+                    self._end(b, now)
+            if trigger.startswith(END_PREFIX):
+                return 0
             for b in self.binds:
                 if b.when.key == trigger and self._ready(b, now):
-                    self._run(b, now)
+                    self._run(b, now, hold=True)
                     n += 1
         return n
 
     def run_now(self, b: Bind, now: float | None = None) -> str | None:
-        """연결 목록에서 시험으로 한 번 (쉬는 시간·켜짐 무시)."""
+        """연결 목록에서 시험으로 한 번 (쉬는 시간·켜짐 무시, 되돌리기 없음)."""
         with self._lock:
             return self._run(b, self.clock() if now is None else now, manual=True)
 
@@ -349,11 +498,18 @@ class BindEngine:
                 on = self.gpio.is_on(name)
                 since = self.gpio.on_since(name)
                 want_on = b.when.event == "on_for"
+                if b.uid in self._active and (on != want_on or b._mark != since):
+                    with self._lock:
+                        self._end(b, now)           # 다시 꺼졌다(켜졌다) → 끝
                 if on == want_on and now - since >= b.when.secs and b._mark != since:
                     b._mark = since
                     with self._lock:
                         if self._ready(b, now):
-                            self._run(b, now)
+                            self._run(b, now, hold=True)
+        with self._lock:
+            for uid, b in list(self._active.items()):
+                if b.when.kind == "loud" and now - self._loud_at.get(uid, now) >= LOUD_END_S:
+                    self._end(b, now)
         temps = [b for b in binds if b.when.kind == "temp"]
         if temps and now >= self._next_temp:
             self._next_temp = now + TEMP_EVERY_S
@@ -375,9 +531,11 @@ class BindEngine:
                 if over and b._armed:
                     b._armed = False
                     if self._ready(b, now):
-                        self._run(b, now)
+                        self._run(b, now, hold=True)
                 elif back:
                     b._armed = True
+                    if b.uid in self._active:
+                        self._end(b, now)
 
     def update_loud(self, dbfs: float, now: float | None = None) -> None:
         now = self.clock() if now is None else now
@@ -385,10 +543,14 @@ class BindEngine:
             for b in self.binds:
                 if b.when.kind != "loud" or dbfs < b.when.num:
                     continue
+                if b.uid in self._active:
+                    self._loud_at[b.uid] = now      # 아직 시끄럽다 → 끝을 미룬다
                 if b.last_fired is not None and now - b.last_fired < max(LOUD_REST_S, b.cooldown):
                     continue
                 if self._ready(b, now):
-                    self._run(b, now)
+                    self._run(b, now, hold=True)
+                    if b.uid in self._active:
+                        self._loud_at[b.uid] = now
 
     def on_minute(self, minute) -> None:
         """분이 바뀔 때 (datetime). 시각 연결과 매시 정각."""

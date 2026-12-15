@@ -20,6 +20,7 @@ class Services:
     clocks: object = None        # clocks.ClockEngine (알람·타이머·스톱워치·뽀모도로)
     zero: object = None          # zero.link.ZeroLink (4단계)
     net: object = None           # net.monitor.NetMonitor (4단계)
+    mqtt: object = None          # iot.hass.HassBridge (MQTT · Home Assistant)
 
 
 class Registry:
@@ -27,9 +28,11 @@ class Registry:
         from .clock_apps import FACTORIES as CLOCK
         from .edit_apps import FACTORIES as EDIT
         from .gpio_apps import FACTORIES
+        from .mqtt_apps import FACTORIES as MQTT
         from .net_apps import FACTORIES as NET
         from .sound_apps import FACTORIES as SOUND
         from .zero_apps import FACTORIES as ZERO
+        from .zero_admin_apps import FACTORIES as ZADMIN
         self.core, self.fonts = core, fonts
         self.svc = svc or Services()
         self.factories = dict(FACTORIES)
@@ -37,7 +40,9 @@ class Registry:
         self.factories.update(SOUND)
         self.factories.update(CLOCK)
         self.factories.update(ZERO)
+        self.factories.update(ZADMIN)
         self.factories.update(NET)
+        self.factories.update(MQTT)
         self._cache: dict[str, Screen] = {}
 
     def is_classic(self, entry) -> bool:

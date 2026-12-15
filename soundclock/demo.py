@@ -29,6 +29,184 @@ def zero_pinctrl_text(levels: dict[int, bool] | None = None) -> str:
     return "\n".join(lines)
 
 
+DEMO_ADMIN_OPS = ("job_start", "job_poll", "job_cancel", "job_list", "apt_search", "apt_upgradable", "pip_list",
+                  "svc_list", "svc_info", "svc_do", "logs", "ssh_info", "ssh_set", "ssh_key_add", "ssh_key_del", "ls",
+                  "file_get", "file_put", "update_begin", "update_chunk", "update_commit", "camera", "speed", "about")
+DEMO_CAPS = ["sign", "jobs", "pkg", "svc", "logs", "ssh", "files", "update", "camera", "speed", "about"]
+APT_LINES = ["$ apt-get update", "Hit:1 http://deb.debian.org/debian trixie InRelease",
+             "Get:2 http://archive.raspberrypi.com/debian trixie InRelease [55.0 kB]", "Fetched 55.0 kB in 1s (48.2 kB/s)",
+             "Reading package lists...", "$ apt-get install htop", "Reading package lists...",
+             "Building dependency tree...", "The following NEW packages will be installed:", "  htop",
+             "Need to get 152 kB of archives.", "Get:1 http://deb.debian.org/debian trixie/main arm64 htop arm64 3.4.1-4 "
+             "[152 kB]", "Selecting previously unselected package htop.", "Unpacking htop (3.4.1-4) ...",
+             "Setting up htop (3.4.1-4) ...", "Processing triggers for man-db (2.13.0-1) ..."]
+
+
+def demo_jpeg(w: int = 272, h: int = 204) -> bytes:
+    """갤러리·시험용 카메라 사진 (하늘·땅·해)."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    y = np.linspace(0, 1, h)[:, None]
+    x = np.linspace(0, 1, w)[None, :]
+    sky = np.stack([40 + 60 * y + 0 * x, 90 + 100 * y + 0 * x, 200 - 40 * y + 0 * x], -1)
+    ground = np.stack([60 + 40 * x + 0 * y, 120 + 30 * x + 0 * y, 50 + 0 * x + 0 * y], -1)
+    img = np.where((y > 0.62)[..., None], ground, sky)
+    sun = (x - 0.72) ** 2 * 1.8 + (y - 0.28) ** 2 < 0.012
+    img[sun] = (255, 220, 120)
+    out = io.BytesIO()
+    Image.fromarray(img.clip(0, 255).astype(np.uint8)).save(out, "JPEG", quality=80)
+    return out.getvalue()
+
+
+class DemoJobs:
+    """가짜 제로 작업: 시작하면 바로 출력이 다 있고, finish()로 끝낸다."""
+
+    def __init__(self):
+        self.jobs: dict = {}
+        self.cancelled: list = []
+
+    def start(self, kind="", action="", pkgs=None, cmd="", **kw):
+        jid = f"j{len(self.jobs) + 1}"
+        names = " ".join(pkgs or [])
+        if kind == "sh":
+            title = str(kw.get("title") or "").strip()[:40] or str(cmd)[:40]
+            if "MQTT" in title:                       # 브로커 만들기 (iot.broker.SETUP_SCRIPT)
+                lines = ["$ " + str(cmd), "→ mosquitto 설치", "Reading package lists...",
+                         "Setting up mosquitto (2.0.21-1) ...", "→ 사용자 만들기 (soundclock)",
+                         "→ 설정 쓰기 (/etc/mosquitto/conf.d/soundclock.conf)", "→ 다시 시작"]
+            else:
+                lines = ["$ " + str(cmd), "Filesystem      Size  Used Avail Use% Mounted on",
+                         "/dev/mmcblk0p2   29G  5.1G   23G  19% /"]
+        elif kind == "pip":
+            title, lines = "pip " + names, ["$ pip install " + names, f"Collecting {names}", f"Successfully installed {names}"]
+        else:
+            title = {"install": "설치 " + names, "remove": "지우기 " + names, "upgrade": "시스템 업그레이드",
+                     "update": "apt update", "autoremove": "안 쓰는 패키지 정리", "fix": "설치 고치기"}.get(action, action)
+            lines = list(APT_LINES)
+        self.jobs[jid] = {"jid": jid, "kind": kind, "title": title, "state": "running", "code": None,
+                          "lines": [[i + 1, t] for i, t in enumerate(lines)], "progress": 0.62,
+                          "phase": "Unpacking htop (3.4.1-4)" if kind == "apt" else "", "secs": 23}
+        return True, {"jid": jid, "title": title}
+
+    def finish(self, jid: str = "", state: str = "done", code: int = 0) -> None:
+        for j in self.jobs.values():
+            if not jid or j["jid"] == jid:
+                j.update(state=state, code=code, progress=1.0 if state == "done" else j["progress"])
+
+    def poll(self, jid="", since=0):
+        j = self.jobs.get(jid)
+        if j is None:
+            return False, "그 작업이 없어요 (에이전트가 다시 시작했나요?)"
+        new = [x for x in j["lines"] if x[0] > int(since or 0)]
+        return True, {**{k: j[k] for k in ("jid", "kind", "title", "state", "code", "progress", "phase", "secs")},
+                      "lines": new, "next": new[-1][0] if new else int(since or 0), "more": False}
+
+    def cancel(self, jid=""):
+        self.cancelled.append(jid)
+        self.finish(jid, "cancelled", -15)
+        return True, {"jid": jid, "state": "cancelled"}
+
+    def list(self):
+        return True, {"jobs": [{**{k: j[k] for k in ("jid", "kind", "title", "state", "code", "progress", "secs")},
+                                "tail": [t for _, t in j["lines"][-2:]]} for j in reversed(list(self.jobs.values()))]}
+
+
+def demo_admin_replies(jobs: DemoJobs) -> dict:
+    import base64
+    picks_installed = {"htop": "3.4.1-4", "git": "1:2.47.2-0.1", "i2c-tools": "4.4-2", "python3-smbus": "4.4-2",
+                       "python3-serial": "3.5-2", "python3-venv": "3.13.5-1", "rpicam-apps": "1.7.0-1"}
+
+    def apt_search(q=None, names=None):
+        if names is not None:
+            return True, {"items": [[n, "", picks_installed.get(n, "")] for n in names], "total": len(names)}
+        items = [["mosquitto", "MQTT version 5.0/3.1.1/3.1 compatible message broker", ""],
+                 ["mosquitto-clients", "Mosquitto command line MQTT clients", ""],
+                 ["python3-paho-mqtt", "MQTT client class (Python 3)", "2.1.0-1"],
+                 ["mqtt-cli", "command line MQTT client", ""]]
+        return True, {"items": items, "total": 4}
+
+    def svc_info(unit=""):
+        return True, {"unit": unit, "desc": "OpenBSD Secure Shell server", "active": "active", "sub": "running",
+                      "enabled": "enabled", "pid": "612", "since": "Sun 2026-12-13 09:12:44 KST", "mem": 6 << 20,
+                      "restarts": "0", "path": f"/usr/lib/systemd/system/{unit}",
+                      "protected": unit == "soundclock-zero.service",
+                      "log": ["2026-12-13T09:12:44+09:00 zero2w sshd[612]: Server listening on 0.0.0.0 port 22.",
+                              "2026-12-13T10:02:11+09:00 zero2w sshd[901]: Accepted publickey for pi from "
+                              "10.12.194.5 port 51544 ssh2: ED25519 SHA256:abc"]}
+
+    def file_get(path="", offset=0, n=32768):
+        text = ("# SOUND CLOCK 제로 메모\nGPIO17 = 버튼\nGPIO27 = LED\n" * 4).encode()
+        return True, {"path": path, "size": len(text), "offset": 0, "data": base64.b64encode(text).decode(),
+                      "eof": True}
+
+    def camera(w=320, h=240):
+        if w > 400:
+            return True, {"path": "/tmp/soundclock-zero-cam.jpg", "size": 812345, "w": w, "h": h}
+        return True, {"path": "/tmp/soundclock-zero-cam.jpg", "size": 9000, "w": w, "h": h,
+                      "data": base64.b64encode(demo_jpeg(w, h)).decode()}
+
+    def file_put(path="", offset=0, data="", final=False, sha="", mode=None):
+        got = int(offset or 0) + len(base64.b64decode(str(data or "")))
+        return True, ({"path": path, "size": got, "done": True} if final else {"path": path, "got": got, "done": False})
+
+    def update_chunk(offset=0, data=""):
+        return True, {"got": int(offset or 0) + len(base64.b64decode(str(data or "")))}
+
+    return {
+        "file_put": file_put,
+        "update_begin": (True, {"chunk": 32768, "from": "2.0"}),
+        "update_chunk": update_chunk,
+        "update_commit": (True, {"from": "2.0", "to": "2.0"}),
+        "job_start": jobs.start, "job_poll": jobs.poll, "job_cancel": jobs.cancel, "job_list": jobs.list,
+        "apt_search": apt_search,
+        "apt_upgradable": (True, {"count": 12, "names": ["bluez", "curl", "libcurl4t64", "openssh-server"],
+                                  "old": False}),
+        "pip_list": (True, {"venv": True, "path": "/home/pi/.local/share/soundclock-zero/venv",
+                            "items": [["paho-mqtt", "2.1.0"], ["smbus2", "0.5.1"], ["adafruit-blinka", "8.47.0"]]}),
+        "svc_list": (True, {"units": [["hciuart.service", "failed", "failed", "enabled", "Configure Bluetooth Modems"],
+                                      ["ssh.service", "active", "running", "enabled", "OpenBSD Secure Shell server"],
+                                      ["soundclock-zero.service", "active", "running", "enabled", "SOUND CLOCK Zero agent"],
+                                      ["NetworkManager.service", "active", "running", "enabled", "Network Manager"],
+                                      ["mosquitto.service", "active", "running", "enabled", "Mosquitto MQTT Broker"],
+                                      ["cron.service", "active", "running", "enabled", "Regular background program"],
+                                      ["bluetooth.service", "inactive", "dead", "enabled", "Bluetooth service"],
+                                      ["nginx.service", "inactive", "dead", "disabled", ""]], "failed": 1}),
+        "svc_info": svc_info,
+        "svc_do": lambda unit="", action="": svc_info(unit),
+        "logs": lambda what="warn", n=80, unit="": (True, {"what": what, "lines": [
+            "2026-12-13T09:12:40+09:00 zero2w kernel: Under-voltage detected! (0x00050005)",
+            "2026-12-13T09:12:47+09:00 zero2w systemd[1]: hciuart.service: Failed with result 'exit-code'.",
+            "2026-12-13T09:13:02+09:00 zero2w soundclock-zero[640]: WARNING 서명이 맞지 않는 요청을 버렸어요: ping (10.12.194.5)",
+            "2026-12-13T10:02:11+09:00 zero2w sshd[901]: Accepted publickey for pi from 10.12.194.5 port 51544 ssh2"]}),
+        "ssh_info": (True, {"active": True, "enabled": True, "state": "active",
+                            "host_fp": "SHA256:Qk5n7c0hQ0e1ZxS3bT9mWf2pJr4vL8yUaN6dKcE1o2M (ED25519)", "pw": True,
+                            "keys": [{"type": "ssh-ed25519", "comment": "soundclock@pi4",
+                                      "fp": "SHA256:7Yb2Kp9sXn3QmV0aLr5tWc8dHf1jGu4eZi6oNk2Bq3A"}],
+                            "logins": [{"t": "2026-12-13T09:58:03", "ok": False, "how": "password", "user": "admin",
+                                        "from": "192.168.0.77"},
+                                       {"t": "2026-12-13T10:02:11", "ok": True, "how": "publickey", "user": "pi",
+                                        "from": "10.12.194.5"}],
+                            "failed": 1, "user": "pi"}),
+        "ssh_set": lambda **kw: (True, {"active": kw.get("on", True), "enabled": True, "pw": kw.get("pw", True),
+                                        "keys": [], "logins": [], "failed": 0, "user": "pi", "host_fp": ""}),
+        "ssh_key_add": lambda key="": (True, {"added": True, "fp": "SHA256:new", "keys": [
+            {"type": "ssh-ed25519", "comment": "soundclock@pi4", "fp": "SHA256:new"}]}),
+        "ssh_key_del": lambda fp="": (True, {"removed": 1, "keys": []}),
+        "ls": lambda path="~": (True, {"path": "/home/pi" if path in ("~", "") else path, "total": 4, "items": [
+            ["projects", True, 0, 1765600000], ["sensors.py", False, 2380, 1765600000],
+            ["notes.txt", False, 120, 1765600000], ["photo.jpg", False, 812345, 1765600000]]}),
+        "file_get": file_get,
+        "camera": camera,
+        "about": (True, {"ver": "2.0", "os": "Debian GNU/Linux 13 (trixie)", "kernel": "6.12.47+rpt-rpi-v8",
+                         "py": "3.13.5", "disk": [31 << 30, 23 << 30], "rr": True, "sudo": True, "admin": True,
+                         "venv": True, "jobs": 0, "caps": DEMO_CAPS, "sha": ""}),
+        "speed": lambda down=0, up="": (True, {"down": base64.b64encode(bytes(int(down or 0))).decode(),
+                                               "up": len(str(up or ""))}),
+    }
+
+
 def demo_replies() -> dict:
     def wifi_connect(ssid="", password=None):
         if password == "wrongpass":
@@ -60,7 +238,11 @@ class DemoZero(ZeroLink):
                  found: list | None = None):
         super().__init__(store, name="pi4", run=lambda argv, timeout=10.0: (127, "", ""),
                          probe=lambda **kw: list(self.demo_found), ifaces=lambda: [], clock=clock, wall=wall)
+        self.jobs = DemoJobs()
         self.replies = demo_replies()
+        self.replies.update(demo_admin_replies(self.jobs))
+        self.agent = "2.0"                    # "1.0"이면 예전 에이전트처럼 (관리 기능 없음)
+        self.admin_on = True
         self.requests: list = []
         self.sent: list = []
         self.kicks = 0
@@ -76,8 +258,10 @@ class DemoZero(ZeroLink):
         self.since = self.clock()
         if online:
             self.route = Route("10.12.194.1", 0, "usb0", "usb")
-            self.hello = {"host": "zero2w", "model": "Raspberry Pi Zero 2 W Rev 1.0", "gpio": True, "ver": "1.0",
+            self.hello = {"host": "zero2w", "model": "Raspberry Pi Zero 2 W Rev 1.0", "gpio": True, "ver": self.agent,
                           "id": ZERO_ID}
+            if self.agent != "1.0":
+                self.hello.update(caps=list(DEMO_CAPS), admin=self.admin_on)
             self.status = {"temp": 47.2, "cpu": 6.5, "mem": [128, 427], "up": 9240, "load": 0.12,
                            "throttled": 0x50000, "gpio": True, "ips": {"usb0": "10.12.194.1"},
                            "wifi": {"if": "wlan0", "q": 52, "dbm": -58, "ssid": "HomeWiFi"}}
@@ -102,10 +286,17 @@ class DemoZero(ZeroLink):
         self.sent.append(msg)
         return self.online
 
+    def set_agent(self, ver: str = "2.0", admin: bool = True) -> None:
+        """붙어 있는 에이전트를 바꾼다 ("1.0" = 관리 기능 없는 예전 것)."""
+        self.agent, self.admin_on = ver, admin
+        self.set_online(self.online)
+
     def request(self, op: str, timeout: float = 10.0, **args) -> tuple:
         self.requests.append((op, args))
         if not self.online:
             return False, NOT_ONLINE
+        if self.agent == "1.0" and op in DEMO_ADMIN_OPS:
+            return False, "모르는 명령"
         r = self.replies.get(op)
         if callable(r):
             return r(**args)
@@ -180,3 +371,65 @@ def demo_net(clock=time.monotonic, wall=time.time, hijack: bool = False) -> NetM
                    (now - 1750, NetEvent("wifi", "up", "HomeWiFi")),
                    (now - 600, NetEvent("usb", "added", "SanDisk Ultra Fit", "storage"))]
     return net
+
+
+class DemoMqttClient:
+    """연결 스레드 없이 바로 "붙는" MQTT 클라이언트 (iot.mqtt.MqttClient 대신, 갤러리·데모).
+    보낸 것은 pubs에, 구독은 subs에 남는다. deliver()로 브로커(HA)가 보낸 것처럼 넣는다."""
+
+    def __init__(self, host, port: int = 1883, *, client_id: str, user: str = "", password: str = "",
+                 tls: bool = False, keepalive: int = 30, will=None, on_connect=None, on_message=None, on_state=None,
+                 up_s: float = 3725.0):
+        self.host_fn = host if callable(host) else (lambda: host)
+        self.port, self.client_id, self.user, self.password, self.tls = port, client_id, user, password, tls
+        self.keepalive, self.will = keepalive, will
+        self.on_connect, self.on_message = on_connect, on_message
+        self.state, self.error, self.host = "off", "", ""
+        self.up_s = up_s
+        self.since, self.retry_at = time.monotonic(), None
+        self.sent = self.received = self.dropped = 0
+        self.pubs: list = []
+        self.subs: list = []
+
+    @property
+    def connected(self) -> bool:
+        return self.state == "connected"
+
+    def start(self) -> None:
+        self.host = str(self.host_fn() or "")
+        self.state = "connected"
+        self.since = time.monotonic() - self.up_s          # 한동안 붙어 있던 것처럼
+        if self.on_connect is not None:
+            self.on_connect(self)
+
+    def stop(self, goodbye=(), timeout: float = 3.0) -> None:
+        self.state = "off"
+
+    def publish(self, topic: str, payload, retain: bool = False) -> bool:
+        if self.state != "connected":
+            return False
+        self.pubs.append((topic, str(payload), retain))
+        self.sent += 1
+        return True
+
+    def subscribe(self, filters) -> None:
+        self.subs += list(filters)
+
+    def deliver(self, topic: str, payload, retain: bool = False) -> None:
+        self.received += 1
+        if self.on_message is not None:
+            self.on_message(topic, payload.encode() if isinstance(payload, str) else payload, retain)
+
+
+def demo_mqtt(path, hub=None, zero=None, net=None, lang=None, clock=time.monotonic, wall=time.time,
+              note: str = "택배가 왔어요"):
+    """192.168.0.5 브로커에 붙어 HA에 알린 다리 (알림 명령 하나를 받은 뒤). path: mqtt.json."""
+    from .iot.hass import HassBridge
+    from .iot.store import MqttStore
+    store = MqttStore(path)
+    store.update(on=True, host="192.168.0.5", user="soundclock", password="Xk3v9QmL2pRt7WzA1bNc4dEf", node="pi4")
+    b = HassBridge(store, hub=hub, zero=zero, net=net, lang=lang, client_factory=DemoMqttClient, clock=clock,
+                   wall=wall, read_temp=lambda: 47.3, hostname="pi4")
+    b.step()                                                 # 붙고 → 알리고 → 상태 보내기
+    b.client.deliver(f"{b.root}/notify", note)
+    return b

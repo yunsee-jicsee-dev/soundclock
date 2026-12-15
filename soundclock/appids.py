@@ -1,4 +1,4 @@
-"""앱 목록 (순수 데이터): 메뉴 11묶음, 앱 79개의 id·묶음·아이콘·이름(한국어/중국어)·만드는 단계.
+"""앱 목록 (순수 데이터): 메뉴 11묶음, 앱 89개의 id·묶음·아이콘·이름(한국어/중국어)·만드는 단계.
 
 화면 코드(apps/registry.py)와 설정 검사(config.py)가 같이 쓴다. 여기에는 무거운 import가 없다.
 """
@@ -78,20 +78,30 @@ APPS: tuple[AppId, ...] = (
     AppId("week", "stats", "week", "7일 통계", "7 天统计", 1),
     AppId("ranking", "stats", "rank", "활동 순위", "活跃排行", 1),
     AppId("pinlog", "stats", "list", "핀 기록", "引脚记录", 1),
-    # 제로 7
+    # 제로 16
     AppId("zconnect", "zero", "key", "제로 연결", "连接 Zero", 4),
     AppId("zstatus", "zero", "zero", "제로 상태", "Zero 状态", 4),
     AppId("zpins", "zero", "pin", "제로 핀", "Zero 引脚", 4),
     AppId("zpinmap", "zero", "header", "제로 핀맵", "Zero 引脚图", 4),
     AppId("zsensors", "zero", "thermo", "제로 센서", "Zero 传感器", 4),
     AppId("znet", "zero", "net", "제로 네트워크", "Zero 网络", 4),
+    AppId("zpkg", "zero", "box", "제로 패키지", "Zero 软件包", 4),
+    AppId("zshell", "zero", "term", "제로 명령", "Zero 命令", 4),
+    AppId("zjobs", "zero", "list", "제로 작업", "Zero 任务", 4),
+    AppId("zsvc", "zero", "gear", "제로 서비스", "Zero 服务", 4),
+    AppId("zlogs", "zero", "scroll", "제로 로그", "Zero 日志", 4),
+    AppId("zssh", "zero", "lock", "제로 SSH", "Zero SSH", 4),
+    AppId("zfiles", "zero", "file", "제로 파일", "Zero 文件", 4),
+    AppId("zcam", "zero", "camera", "제로 카메라", "Zero 摄像头", 4),
+    AppId("zupdate", "zero", "update", "제로 업데이트", "Zero 更新", 4),
     AppId("zpower", "zero", "power", "제로 전원", "Zero 电源", 4),
-    # 연결 5
+    # 연결 6
     AppId("network", "connect", "nodes", "네트워크", "网络", 4),
     AppId("wifi", "connect", "wifi", "Wi-Fi", "Wi-Fi", 4),
     AppId("lan", "connect", "lan", "랜선", "网线", 4),
     AppId("usb", "connect", "usb", "USB 장치", "USB 设备", 4),
     AppId("bluetooth", "connect", "bt", "블루투스", "蓝牙", 4),
+    AppId("mqtt", "connect", "home", "MQTT · HA", "MQTT · HA", 4),
     # 도구 10
     AppId("metronome", "tools", "metronome", "메트로놈", "节拍器", 5),
     AppId("media", "tools", "media", "미디어", "媒体", 5),
@@ -103,7 +113,8 @@ APPS: tuple[AppId, ...] = (
     AppId("life", "tools", "life", "생명 게임", "生命游戏", 5),
     AppId("saver", "tools", "star", "화면 보호기", "屏幕保护", 5),
     AppId("lcdtest", "tools", "test", "LCD 테스트", "LCD 测试", 5),
-    # 시스템 5
+    # 시스템 6
+    AppId("sysupdate", "system", "update", "시스템 업데이트", "系统更新", 4),
     AppId("sysinfo", "system", "info", "시스템 정보", "系统信息", 5),
     AppId("cpugraph", "system", "graph", "CPU 그래프", "CPU 曲线", 5),
     AppId("power", "system", "volt", "전원 상태", "电源状态", 5),
@@ -136,6 +147,17 @@ SPECIAL_TITLES = {
     "zfind": ("제로 찾기", "寻找 Zero"),
     "zhelp": ("제로 도움말", "Zero 帮助"),
     "zwifi": ("제로 Wi-Fi", "Zero Wi-Fi"),
+    "zjob": ("작업 보기", "任务输出"),
+    "ztext": ("글 보기", "查看文本"),
+    "zpkgpick": ("추천 패키지", "推荐软件包"),
+    "zpkgfind": ("apt 찾기", "搜索 apt"),
+    "zpiplist": ("pip 패키지", "pip 包"),
+    "zsvcinfo": ("서비스", "服务"),
+    "zsshkeys": ("로그인 열쇠", "登录密钥"),
+    "zfile": ("파일 보기", "查看文件"),
+    "zsshinst": ("SSH로 설치", "通过 SSH 安装"),
+    "mqttbroker": ("MQTT 브로커", "MQTT 代理"),
+    "mqttfind": ("브로커 찾기", "搜索代理"),
     "wifiap": ("Wi-Fi", "Wi-Fi"),
     "usbdev": ("USB 장치", "USB 设备"),
     "lanif": ("랜선", "网线"),

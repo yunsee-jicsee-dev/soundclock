@@ -10,6 +10,13 @@ TCP 47811: 한 줄에 JSON 하나 (UTF-8, 한 줄 64KiB까지).
        제로 → setup_ok · pin · pulse · pin_error · status · wifi_switch · reply {id, ok, data|error} · bye
 UDP 47812: 찾기. probe {app:"soundclock"} → here {id, host, model, paired, port, ver}
   IPv4 방송, IPv6 ff02::114 (링크 로컬 멀티캐스트).
+
+에이전트 2.0 (hello에 caps·admin): 관리 요청(SIGNED_OPS)은 요청마다 sig를 붙인다.
+  sig = HMAC(token, "req:" + 요청 JSON(sig 빼고, 키 정렬, 빈칸 없이) + ":" + 제로nonce + ":" + Pi4nonce)
+  요청 id는 한 연결 안에서 늘 커져야 한다 (다시 보낸 요청은 거절). 제로 → job_done {jid, title, state, …}
+  작업(job_start·job_poll·job_cancel·job_list), 패키지(apt_search·apt_upgradable·pip_list),
+  서비스(svc_list·svc_info·svc_do), 로그(logs), SSH(ssh_info·ssh_set·ssh_key_add·ssh_key_del),
+  파일(ls·file_get·file_put), 자체 업데이트(update_begin·update_chunk·update_commit), camera, speed, about.
 """
 from __future__ import annotations
 
@@ -30,6 +37,10 @@ CODE_LEN = 6
 
 REQUEST_OPS = ("pinctrl", "i2c_scan", "onewire", "net", "wifi_scan", "wifi_connect", "wifi_confirm", "power",
                "unpair")
+SIGNED_OPS = ("job_start", "job_poll", "job_cancel", "job_list", "apt_search", "apt_upgradable", "pip_list",
+              "svc_list", "svc_info", "svc_do", "logs", "ssh_info", "ssh_set", "ssh_key_add", "ssh_key_del", "ls",
+              "file_get", "file_put", "update_begin", "update_chunk", "update_commit", "camera", "speed", "about")
+CHUNK = 32768                     # 파일·업데이트 조각 (base64로 한 줄 64KiB 안에 들어간다)
 
 
 def new_token() -> str:
@@ -50,6 +61,14 @@ def welcome_mac(token_hex: str, zero_nonce: str, pi_nonce: str) -> str:
     key = bytes.fromhex(token_hex)
     return hmac.new(key, b"zero:" + bytes.fromhex(pi_nonce) + b":" + bytes.fromhex(zero_nonce),
                     hashlib.sha256).hexdigest()
+
+
+def req_sig(token_hex: str, zero_nonce: str, pi_nonce: str, msg: dict) -> str:
+    """관리 요청 서명 (제로 에이전트 2.0의 req_sig와 같다)."""
+    body = json.dumps({k: v for k, v in msg.items() if k != "sig"}, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
+    return hmac.new(bytes.fromhex(token_hex), b"req:" + body.encode("utf-8") + b":" + bytes.fromhex(zero_nonce)
+                    + b":" + bytes.fromhex(pi_nonce), hashlib.sha256).hexdigest()
 
 
 def encode(msg: dict) -> bytes:
