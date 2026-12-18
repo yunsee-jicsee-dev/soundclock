@@ -22,7 +22,7 @@ from ..net.cmd import run_cmd
 from ..net.text import msg
 from ..render.pages import W, _faces, _text
 from ..sysjob import LocalJob
-from ..zero import sshinstall
+from ..zero import logins, sshinstall
 from . import fmt
 from .base import Outcome, Row, Screen, tr
 from .widgets import SPINNER, ConfirmScreen, JobHolder, TextEntry
@@ -1805,17 +1805,20 @@ def _me() -> str:
 
 
 class SshWizard(ListScreen):
-    """주소·사용자·비밀번호를 넣고 Enter: 제로에 SSH로 들어가 에이전트를 설치(다시 설치)하고 짝까지."""
+    """주소·사용자·비밀번호를 넣고 Enter: 제로에 SSH로 들어가 에이전트를 설치(다시 설치)하고 짝까지.
+    넣은 칸은 제로 칸마다 기억한다 (logins: 다시 열어도 zero.local·빈 비밀번호로 돌아가지 않게)."""
     app_id = "zsshinst"
 
-    def __init__(self, core, fonts, svc):
+    def __init__(self, core, fonts, svc, memory: logins.LoginMemory | None = None):
         super().__init__(core, fonts, svc)
+        self.memory = memory or logins.shared()
+        saved = self.memory.get(self.slot)
         z = self.zero
         name = (z.store.hostname if z is not None and z.store.hostname else "") or "zero"
-        self.host = name if "." in name else f"{name}.local"
-        self.user = _me()
-        self.password = ""
-        self.usb = False
+        self.host = saved.get("host") or (name if "." in name else f"{name}.local")
+        self.user = saved.get("user") or _me()
+        self.password = saved.get("password", "")
+        self.usb = bool(saved.get("usb", False))
         self.job: sshinstall.SshInstall | None = None
 
     def items(self, v):
@@ -1824,6 +1827,7 @@ class SshWizard(ListScreen):
                ("user", Row(KO_ZH(lang, "사용자", "用户"), self.user[:14], icon="key", more=True)),
                ("pw", Row(KO_ZH(lang, "비밀번호", "密码"), "••••" if self.password else KO_ZH(lang, "없음 (열쇠)", "无 (密钥)"),
                           icon="lock", more=True)),
+               ("keep", Row(KO_ZH(lang, "비밀번호 기억", "记住密码"), _on_off(self.memory.keep_pw, lang), icon="star")),
                ("usb", Row(KO_ZH(lang, "USB 연결도 켜기", "同时开启 USB 连接"), _on_off(self.usb, lang), icon="usb")),
                ("go", Row(KO_ZH(lang, "설치 시작", "开始安装"), icon="update"))]
         if self.job is not None:
@@ -1836,20 +1840,30 @@ class SshWizard(ListScreen):
         lang = v.lang
         if key in ("host", "user", "pw"):
             def done(text, v2, key=key):
-                setattr(self, {"host": "host", "user": "user", "pw": "password"}[key],
-                        text if key == "pw" else text.strip())
+                field = {"host": "host", "user": "user", "pw": "password"}[key]
+                setattr(self, field, text if key == "pw" else text.strip())
+                self.memory.put(self.slot, **{field: getattr(self, field)})      # 다음에 열어도 그대로
                 return Outcome(pop=True)
             title = {"host": KO_ZH(lang, "제로 주소", "Zero 地址"), "user": KO_ZH(lang, "제로 사용자", "Zero 用户"),
                      "pw": KO_ZH(lang, "제로 비밀번호", "Zero 密码")}[key]
             note = {"host": KO_ZH(lang, "이름.local 또는 IP", "名称.local 或 IP"),
                     "user": KO_ZH(lang, "Imager에서 만든 사용자", "Imager 里创建的用户"),
-                    "pw": KO_ZH(lang, "SSH·sudo 비밀번호 (저장 안 해요)", "SSH·sudo 密码 (不保存)")}[key]
+                    "pw": (KO_ZH(lang, "SSH·sudo 비밀번호 · 비우고 OK = 지우기", "SSH·sudo 密码 · 留空按 OK = 清除")
+                           if self.memory.keep_pw else
+                           KO_ZH(lang, "SSH·sudo 비밀번호 (이번 실행만 기억)", "SSH·sudo 密码 (仅本次运行记住)"))}[key]
             value = {"host": self.host, "user": self.user, "pw": self.password}[key]
             return Outcome(push=TextEntry(self.core, self.fonts, self.svc, title, done, value=value,
                                           secret=key == "pw", min_len=0 if key == "pw" else 1, max_len=63, note=note))
         if key == "usb":
             self.usb = not self.usb
+            self.memory.put(self.slot, usb=self.usb)
             return None
+        if key == "keep":
+            on = not self.memory.keep_pw
+            self.memory.set_keep_pw(on)
+            return Outcome(toast=(KO_ZH(lang, "비밀번호 기억", "记住密码"),
+                                  KO_ZH(lang, "이 Pi 4에 저장해요 (나만 읽는 파일)", "保存在本机 Pi 4 (仅自己可读)") if on else
+                                  KO_ZH(lang, "파일에서 지웠어요 · 끌 때까지만 기억", "已从文件删除 · 仅本次运行记住")))
         if key == "go":
             if self.job is not None and self.job.state == "running":
                 return Outcome(push=ZJobView(self.core, self.fonts, self.svc, self.job))
@@ -1878,14 +1892,16 @@ class SshWizard(ListScreen):
 SSH_HELP = {
     "ko": ["제로에서 SSH가 켜져 있어야 해요 (Raspberry Pi Imager → 설정 → 서비스 → SSH 켜기).",
            "주소: 제로 이름.local (예: zero.local) 또는 IP. 안 되면 IP로 해 봐요.",
-           "사용자·비밀번호: Imager에서 만든 것. 비밀번호는 이 설치에만 쓰고 저장하지 않아요.",
+           "사용자·비밀번호: Imager에서 만든 것. 넣은 칸은 제로마다 기억해요 (비밀번호는 나만 읽는 파일에).",
+           "비밀번호를 남기기 싫으면 '비밀번호 기억'을 꺼요 (파일에서 지우고 끌 때까지만 기억).",
            "이 Pi 4의 SSH 열쇠를 제로에 넣어서, 다음부터는 비밀번호 없이 다시 설치·업데이트해요.",
            "설치가 끝나면 짝 맺기 코드를 읽어서 저절로 짝을 맺어요.",
            "USB 연결도 켜기: 제로 데이터 포트를 Pi 4 USB에 꽂아 쓰려면 켜요 (다시 켜야 적용).",
            "SD를 새로 구워서 호스트 열쇠가 바뀌면 멈춰요 → Enter로 예전 열쇠를 잊고 다시."],
     "zh": ["Zero 需要开启 SSH (Raspberry Pi Imager → 设置 → 服务 → 开启 SSH)。",
            "地址: Zero 名称.local (例: zero.local) 或 IP。不行就用 IP。",
-           "用户·密码: Imager 里创建的。密码只用于这次安装，不保存。",
+           "用户·密码: Imager 里创建的。填写的内容按每台 Zero 记住 (密码存于仅自己可读的文件)。",
+           "不想保存密码时关闭「记住密码」(从文件删除，只在本次运行中记住)。",
            "会把本机 Pi 4 的 SSH 密钥加入 Zero，以后重装·更新无需密码。",
            "安装完成后自动读取配对码并配对。",
            "同时开启 USB 连接: 要用 Zero 数据口接 Pi 4 USB 时开启 (重启后生效)。",

@@ -12,6 +12,7 @@ from ..net import nm
 from ..net.text import msg, throttle_text  # noqa: F401 (throttle_text: 이 화면들이 쓴다)
 from ..render.pages import W, _faces, _text
 from ..zero.backend import ZERO_LOCKED, is_zero, zero_slot
+from ..zero import logins
 from ..zero.discover import path_text
 from ..zero.names import josa, slotify
 from . import fmt
@@ -346,17 +347,18 @@ class ZConnectApp(ListScreen):
 
 
 class ZFindScreen(ListScreen):
-    """제로 찾기 → 고르기 → 코드 6자리."""
+    """제로 찾기 → 고르기 → 코드 6자리. "주소로 찾기"에 넣은 주소는 제로 칸마다 기억해서 다음에도 같이 찾는다."""
     app_id = "zfind"
 
-    def __init__(self, core, fonts, svc):
+    def __init__(self, core, fonts, svc, memory: logins.LoginMemory | None = None):
         super().__init__(core, fonts, svc)
+        self.memory = memory or logins.shared()
         self.found: list | None = None
-        self.target = ""
+        self.target = self.memory.get(self.slot).get("find", "")
 
     def on_show(self, v):
         if self.found is None and not self.jobs.busy:
-            self._search(v)
+            self._search(v, self.target)
 
     def _search(self, v, target: str = "") -> None:
         z = self.zero
@@ -399,11 +401,12 @@ class ZFindScreen(ListScreen):
             return None
         if key == "addr":
             def done(text, v2):
+                self.memory.put(self.slot, find=text.strip())          # 비우고 OK = 잊기
                 self._search(v2, text.strip())
                 return Outcome(pop=True)
             return Outcome(push=TextEntry(self.core, self.fonts, self.svc, KO_ZH(lang, "제로 주소", "Zero 地址"), done,
-                                          value=self.target or "", max_len=40,
-                                          note=KO_ZH(lang, "IP 또는 이름.local", "IP 或 名称.local")))
+                                          value=self.target or "", min_len=0, max_len=40,
+                                          note=KO_ZH(lang, "IP 또는 이름.local · 비우면 잊기", "IP 或 名称.local · 留空 = 忘记")))
         if key == "help":
             return Outcome(push=ZHelpScreen(self.core, self.fonts, self.svc, page=2))
         if key.startswith("f:"):
@@ -998,10 +1001,12 @@ class ZWifiScreen(ListScreen):
     app_id = "zwifi"
     need_online = True
 
-    def __init__(self, core, fonts, svc):
+    def __init__(self, core, fonts, svc, memory: logins.LoginMemory | None = None):
         super().__init__(core, fonts, svc)
+        self.memory = memory or logins.shared()
         self.aps: list | None = None
         self.err = ""
+        self.typed: dict[str, str] = {}           # 이번에 넣은 비밀번호 (틀렸을 때 고쳐 쓰게)
 
     def on_show(self, v):
         if self.aps is None and not self.jobs.busy:
@@ -1054,9 +1059,11 @@ class ZWifiScreen(ListScreen):
         sec = str(ap.get("security", ""))
         if sec and sec != "--":
             def done(pw, v2):
+                self.typed[ssid] = pw
                 self._connect(ssid, pw, v2)
                 return Outcome(pop=True)
             return Outcome(push=TextEntry(self.core, self.fonts, self.svc, ssid[:14], done, secret=True,
+                                          value=self.typed.get(ssid) or self.memory.wifi_password(ssid),
                                           min_len=8, max_len=63,
                                           note=KO_ZH(lang, "제로 Wi-Fi 비밀번호", "Zero Wi-Fi 密码") + warn))
 
@@ -1078,6 +1085,8 @@ class ZWifiScreen(ListScreen):
             title = f"Zero Wi-Fi · {ssid}"[:20]
             if not ok:
                 return Outcome(toast=(title, wifi_error(str(data), v2.lang)))
+            if password:
+                self.memory.put_wifi(ssid, password)                  # 붙었으면 다음에도 채워 둔다
             state = data.get("state") if isinstance(data, dict) else ""
             if state == "testing":
                 return Outcome(toast=(title, KO_ZH(v2.lang, "바꿨어요. Pi 4가 2분 안에 다시 닿으면 그대로 둬요",

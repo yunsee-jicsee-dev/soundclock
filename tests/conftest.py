@@ -6,6 +6,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import numpy as np
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _zero_login_memory(tmp_path, monkeypatch):
+    """제로 입력 칸 기억(zero_login.json)은 시험마다 따로 (집 폴더에 쓰지 않게)."""
+    from soundclock.zero import logins
+    monkeypatch.setattr(logins, "default_login_path", lambda: tmp_path / "zero_login.json")
+    monkeypatch.setattr(logins, "_shared", {})
 
 
 def sine(f, n, rate=48000, amp=0.5, phase_i=0):
