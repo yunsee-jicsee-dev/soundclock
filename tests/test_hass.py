@@ -95,7 +95,8 @@ def cfg_topic(comp, oid, node="pi4test"):
 
 
 class Rig:
-    def __init__(self, tmp_path, *, pins=PINS, zero=False, online=True, net=True, lang="ko", **store_kw):
+    def __init__(self, tmp_path, *, pins=PINS, zero=False, online=True, net=True, lang="ko", zeros=None,
+                 zero_pins=None, **store_kw):
         st = State.from_config(Config())
         st.gpio_pins = [dict(p) for p in pins]
         st.gpio_scenes = [dict(s) for s in SCENES]
@@ -104,6 +105,9 @@ class Rig:
         if zero:
             st.zero_pins = [{"name": "relay", "pin": 22, "mode": "out", "label": "릴레이"}]
             self.zero = DemoZero(PairStore(tmp_path / "zero.json"), online=online, clock=lambda: self.t)
+        if zeros is not None:                     # 제로 여러 대 (ZeroFleet)
+            self.zero = zeros(self)
+            st.zero_pins = [dict(d) for d in (zero_pins or [])]
         self.be = FakeBackend()
         self.hub = GpioHub(Config(), st, backend=self.be, stats_path=tmp_path / "s.json", log_dir=tmp_path / "l",
                            pinctrl_runner=lambda: ({}, ""), read_temp=lambda: 40.0, clock=lambda: self.t,
@@ -464,7 +468,7 @@ def test_zero_entities_states_and_onewire(tmp_path):
     assert temp["availability"] == [{"topic": f"{ROOT}/status"}, {"topic": f"{ROOT}/zero/status"}]
     assert temp["availability_mode"] == "all"
     d = temp["device"]
-    assert d["via_device"] == DEV and d["name"] == "SOUND CLOCK Zero zero2w" and d["sw_version"] == "2.0"
+    assert d["via_device"] == DEV and d["name"] == "SOUND CLOCK Zero zero2w" and d["sw_version"] == "2.1"
     assert d["model"] == "Raspberry Pi Zero 2 W Rev 1.0"
     relay = cf[cfg_topic("switch", "pin_zero-relay")]
     assert relay["name"] == "릴레이" and relay["state_topic"] == f"{ROOT}/pin/zero.relay/state"

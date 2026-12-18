@@ -120,17 +120,17 @@ def tone(line: str) -> str:
     return ""
 
 
-def since_text(stamp) -> str:
-    """systemd 시각('Sun 2026-12-13 09:12:44 KST') → '12-13 09:12' (모르면 '-')."""
-    m = re.search(r"\d{4}-(\d{2}-\d{2})[ T](\d{2}:\d{2})", str(stamp or ""))
-    return f"{m.group(1)} {m.group(2)}" if m else "-"
-
-
 def show_line(line: str, lang: str) -> str:
     """도움말 줄(→ …)은 화면 언어로."""
     if line.startswith("→ "):
         return "→ " + msg(line[2:], lang)
     return line
+
+
+def since_text(stamp) -> str:
+    """systemd 시각('Sun 2026-12-13 09:12:44 KST') → '12-13 09:12' (모르면 '-')."""
+    m = re.search(r"\d{4}-(\d{2}-\d{2})[ T](\d{2}:\d{2})", str(stamp or ""))
+    return f"{m.group(1)} {m.group(2)}" if m else "-"
 
 
 def layout(fonts, lang: str, lines, width: int = 150, indent: int = 6) -> list[tuple]:

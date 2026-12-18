@@ -162,15 +162,16 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     def wall_dt():
         return datetime.fromtimestamp(clk.wall)
 
-    def shot(name: str, settle: float = 1.2) -> None:
+    def shot(name: str, settle: float = 1.2, ctl=None) -> None:
+        c = ctl if ctl is not None else s           # ctl: 다른 화면 묶음 (제로 두 대 사진)
         t = clk.mono
         for k in range(int(settle / 0.05)):
-            s.frame(t + k * 0.05, wall_dt(), None, 0.0, False)
+            c.frame(t + k * 0.05, wall_dt(), None, 0.0, False)
         clk.step(settle)
         for _ in range(37):               # 펄스 카운터가 0Hz로 보이지 않게 (시계를 옮긴 뒤 1초 창 안에)
             hub.backend_drive(22)
         hub.tick(clk.mono)
-        fb = s.frame(clk.mono, wall_dt(), None, 0.0, False)
+        fb = c.frame(clk.mono, wall_dt(), None, 0.0, False)
         img = to_image(fb)
         p = out / f"{len(paths):02d}_{name}.png"
         img.resize((img.width * 3, img.height * 3), Image.NEAREST).save(p)
@@ -295,11 +296,13 @@ def render_gallery(out_dir: Path, core, fonts, lang: str = "ko", theme: int = 0)
     clk.wall = wall_keep
     _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot)
     _admin_and_mqtt_shots(s, core, fonts, svc, clk, lang, shot)
+    _fleet_shots(core, fonts, svc, state, clk, shot, out / ".tmp")
     s.navigator.stack[:] = ["menu", "cat:sound", ComingSoon(core, fonts, svc, "tuner")]
     shot("coming_soon")
     s.navigator.stack[:] = []
     s.toast("장면 · 영화" if lang != "zh" else "场景 · 电影", "핀 2개" if lang != "zh" else "2 个引脚", clk.mono)
     shot("toast", settle=0.6)
+    _look_shots(s, state, cmd, shot)
     contact_sheet(thumbs, cols=6).save(out / "sheet.png")
     paths.append(out / "sheet.png")
     hub.close()
@@ -339,6 +342,29 @@ def _helpers(s, clk, shot):
         holder.job = Job(lambda: (True, None), start=False)
         holder.label = label
     return view, show, busy
+
+
+def _look_shots(s, state, cmd, shot) -> None:
+    """3.2 화면 모양: 화면 모양 앱, 아이콘 메뉴(상태 줄 없이·미끄러지는 중), 큰 카드·목록, 움직이는 값 막대."""
+    s.navigator.stack[:] = ["menu", "lookset"]
+    shot("app_lookset", settle=2.5)                  # 앞 토스트가 다 사라진 뒤
+    s.navigator.stack[:] = []
+    state.page = 0
+    cmd("enter")                                     # 키로 연다: 메뉴를 30초 두면 홈으로 가는 시계도 새로 센다
+    state.status_bar = False
+    shot("menu_nobar")
+    state.status_bar = True
+    cmd("right")
+    shot("menu_gliding", settle=0.05)               # 고른 칸 막대가 옆 칸으로 미끄러지는 중
+    shot("menu_landed")
+    for style in ("card", "list"):
+        state.menu_style = style
+        shot(f"menu_{style}")
+    state.menu_style = "icons"
+    s.navigator.stack[:] = ["menu", "soundset"]
+    shot("soundset_rest")
+    cmd("right")
+    shot("soundset_slider", settle=0.05)            # 음량 손잡이가 미끄러지는 중
 
 
 def _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot) -> None:
@@ -413,6 +439,43 @@ def _zero_and_net_shots(s, core, fonts, svc, clk, lang, shot) -> None:
     show(["menu", "zpins"], "zpins_offline")
     show(["menu", "zsensors"], "zsensors_offline")
     zero.set_online(True)
+
+
+def _fleet_shots(core, fonts, svc, state, clk, shot, tmp: Path) -> None:
+    """3.3: 제로 두 대 — 제로 묶음(제로 1·2 칸), 제로 개수, 제로 2의 앱, 성능 창, 먼저 제로 고르기."""
+    from dataclasses import replace
+    from .demo import demo_fleet
+    fleet = demo_fleet(tmp / "fleet", count=2, clock=lambda: clk.mono, wall=lambda: clk.wall)
+    keep = state.zero_count
+    state.zero_count = 2
+    fs = ScreenController(core, fonts, state, UiConfig(), svc=replace(svc, zero=fleet.link(1), zeros=fleet))
+
+    def show(stack: list, name: str) -> None:
+        fs.navigator.stack[:] = stack
+        top = fs.registry.get(fs.navigator.top)
+        if top is not None:
+            top.on_show(fs._ctx_view(clk.mono))
+        shot(name, ctl=fs)
+
+    def key(*cmds) -> None:
+        for c in cmds:
+            fs.command(c, clk.mono)
+
+    show(["menu", "cat:zero"], "cat_zero_fleet")
+    show(["menu", "cat:zero", "zcount"], "zcount")
+    show(["menu", "cat:zero", "zdev:2"], "zdev_2")
+    show(["menu", "cat:zero", "zdev:2", "zstatus@2"], "zstatus_2")
+    show(["menu", "cat:zero", "zperf"], "zperf_cpu")
+    key("enter")                                         # 코어별
+    shot("zperf_cores", ctl=fs)
+    key("left", "down")                                  # 전체로 돌아와 메모리
+    shot("zperf_mem", ctl=fs)
+    key("down", "down")                                  # 디스크 → 네트워크
+    shot("zperf_net", ctl=fs)
+    key("up", "up", "up", "page1")                       # CPU로 올라가 숫자 키 2 → 제로 2의 CPU
+    shot("zperf_zero2", ctl=fs)
+    show(["menu", "cat:files", "zsend"], "zpick_send")
+    state.zero_count = keep
 
 
 def _admin_and_mqtt_shots(s, core, fonts, svc, clk, lang, shot) -> None:

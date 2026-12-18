@@ -31,18 +31,30 @@ def _run(screen):
     return net.run if net is not None else run_cmd
 
 
+def _links(screen) -> list:
+    """붙어 있을 수 있는 제로 연결들 (제로가 여럿이면 모두)."""
+    zs = getattr(screen, "zeros", None)
+    return zs.links() if zs is not None else [screen.zero]
+
+
 def zero_iface(screen) -> str:
-    """제로 연결이 지금 쓰는 인터페이스 이름 (없으면 "")."""
-    z = screen.zero
-    if z is not None and z.online and z.route is not None:
-        return z.route.ifname
-    return ""
+    """제로 연결이 지금 쓰는 인터페이스 이름 (없으면 ""). 여러 대면 첫 제로의 것."""
+    names = zero_ifaces(screen)
+    return names[0] if names else ""
+
+
+def zero_ifaces(screen) -> list[str]:
+    """붙은 제로들이 지금 쓰는 인터페이스 이름들 (USB 두 개에 제로 두 대: ["usb0", "usb1"])."""
+    out = []
+    for z in _links(screen):
+        if z is not None and z.online and z.route is not None and z.route.ifname and z.route.ifname not in out:
+            out.append(z.route.ifname)
+    return out
 
 
 def is_zero_usb(screen, dev) -> bool:
     """이 USB 장치가 제로인지 (제로 연결이 그 인터페이스를 쓰거나, 제로 USB 주소 대역)."""
-    zi = zero_iface(screen)
-    if zi and zi in dev.ifnames:
+    if set(zero_ifaces(screen)) & set(dev.ifnames):
         return True
     net = screen.net
     for f in net.ifaces if net is not None else []:
@@ -129,7 +141,7 @@ class NetworkApp(NetList):
         if net.hijack:
             out.append(("hijack", Row(KO_ZH(lang, "인터넷이 USB로!", "网络走了 USB!"), net.hijack.get("dev", ""),
                                       icon="usb")))
-        zi = zero_iface(self)
+        zi = zero_ifaces(self)
         for f in sorted((f for f in net.ifaces if f.kind in ("wifi", "lan", "usb") and not f.master),
                         key=lambda f: ("wifi", "lan", "usb").index(f.kind)):
             # 이름은 인터페이스만 (종류는 아이콘이 말해 준다), 오른쪽은 지금 무엇에 붙어 있는지
@@ -138,11 +150,11 @@ class NetworkApp(NetList):
                 out.append((f"if:{f.name}", Row(f.name, right, icon="wifi", more=True, dim=not f.up)))
             elif f.kind == "lan":
                 right = f.ip if f.up else KO_ZH(lang, "케이블 없음", "未接网线")
-                if f.name == zi:
+                if f.name in zi:
                     right = KO_ZH(lang, "제로 · ", "Zero · ") + right
                 out.append((f"if:{f.name}", Row(f.name, right, icon="lan", more=True, dim=not f.up)))
             else:
-                right = KO_ZH(lang, "제로", "Zero") if f.name == zi else (f.ip or "-")
+                right = KO_ZH(lang, "제로", "Zero") if f.name in zi else (f.ip or "-")
                 out.append((f"if:{f.name}", Row(f.name, right, icon="usb", more=True, dim=not f.up)))
         if net.routes:
             r = net.routes[0]
@@ -257,7 +269,7 @@ class IfaceScreen(ZeroBits, Screen):
         warn = []
         if net is not None and net.routes and net.routes[0].get("dev") == name:
             warn.append(KO_ZH(lang, "인터넷이 이 길로 가요. 끊으면 인터넷이 끊길 수 있어요.", "网络走这条线路，断开可能会断网。"))
-        if zero_iface(self) == name:
+        if name in zero_ifaces(self):
             warn.append(KO_ZH(lang, "제로가 이 길로 붙어 있어요. 제로와도 끊겨요.", "Zero 经这条线路连接，也会断开。"))
 
         def yes(v2):
@@ -300,7 +312,7 @@ class IfaceScreen(ZeroBits, Screen):
         rows.append(("MAC", f.mac or "-"))
         if f.driver:
             rows.append((KO_ZH(lang, "드라이버", "驱动"), f.driver))
-        zero_here = zero_iface(self) == self.name
+        zero_here = self.name in zero_ifaces(self)
         draw_kv(self, fb, v, rows[:6 if zero_here else 7], 16, 13)
         if zero_here:
             _, small = _faces(lang)
@@ -319,13 +331,13 @@ class LanApp(NetList):
         lang = v.lang
         net = self.net
         out = []
-        zi = zero_iface(self)
+        zi = zero_ifaces(self)
         for f in net.iface("lan") if net is not None else []:
             if f.up:
                 right = f.ip or KO_ZH(lang, "주소 없음", "无地址")         # 속도는 자세히 화면에
             else:
                 right = KO_ZH(lang, "케이블 없음", "未接网线")
-            if f.name == zi:
+            if f.name in zi:
                 right = KO_ZH(lang, "제로 · ", "Zero · ") + right
             out.append((f"if:{f.name}", Row(f.name, right, icon="lan", more=True, dim=not f.up)))
         return out
@@ -401,8 +413,7 @@ class WifiApp(NetList):
         return out
 
     def _warn(self, lang: str) -> str:
-        z = self.zero
-        if z is not None and z.online and z.route is not None and z.route.path == "wifi":
+        if any(z is not None and z.online and z.route is not None and z.route.path == "wifi" for z in _links(self)):
             return KO_ZH(lang, " 제로가 Wi-Fi로 붙어 있어요. 다른 Wi-Fi로 바꾸면 제로와 끊길 수 있어요.",
                          " Zero 经 Wi-Fi 连接，换 Wi-Fi 可能会与 Zero 断开。")
         return ""

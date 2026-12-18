@@ -46,7 +46,7 @@ def date_key(t: float) -> str:
 
 
 def _empty_day() -> dict:
-    return {"h": [[0.0] * len(METRICS) for _ in range(24)], "src": {}}
+    return {"h": [[0.0] * len(METRICS) for _ in range(24)], "src": {}, "sess": [0, 0.0, 0.0]}
 
 
 class _PinStat:
@@ -56,6 +56,13 @@ class _PinStat:
         self.ring: dict[int, list] = {}         # 분 번호(wall//60) → [켜진 초, 바뀐 수]
         self.on_from: tuple[float, float, float] | None = None   # (mono, wall, duty)
         self.marks: list[float] = []            # 최근 60분 동안 바뀐 순간(wall)
+        self.extra = _empty_extra()             # 켜짐 세션 통계 (처음부터)
+        self.sess_from: float | None = None     # 지금 켜짐 세션이 시작된 monotonic
+
+
+def _empty_extra() -> dict:
+    """켜짐 세션: 끝난 세션 수·합계·최장(초), 마지막 켜짐/꺼짐 시각, 처음 본 시각."""
+    return {"sessions": 0, "sess_s": 0.0, "max_on_s": 0.0, "last_on": 0.0, "last_off": 0.0, "first": 0.0}
 
 
 class PinStats:
@@ -114,6 +121,7 @@ class PinStats:
                 self._add(p, ev.wall, "pulses", ev.count)
                 return
             self._close_on(p, ev.mono, ev.wall)
+            self._session(p, ev)
             if ev.source != "start":
                 self._add(p, ev.wall, "changes", 1)
                 day = self._day(p, ev.wall)
@@ -128,6 +136,29 @@ class PinStats:
                 p.marks.append(ev.wall)
             p.on_from = (ev.mono, ev.wall, ev.duty if ev.duty > 0 else 1.0) if ev.on_after else None
             self._prune_ring(p, ev.wall)
+
+    def _session(self, p: _PinStat, ev) -> None:
+        """켜짐 세션: 꺼짐→켜짐에서 시작, 켜짐→꺼짐에서 끝 (길이·횟수·최장을 센다)."""
+        x = p.extra
+        if not x["first"]:
+            x["first"] = ev.wall
+        if ev.on_after and p.sess_from is None:
+            p.sess_from = ev.mono
+            if ev.source != "start" or not x["last_on"]:
+                x["last_on"] = ev.wall
+        elif not ev.on_after and p.sess_from is not None:
+            secs = max(0.0, ev.mono - p.sess_from)
+            p.sess_from = None
+            x["sessions"] += 1
+            x["sess_s"] += secs
+            x["max_on_s"] = max(x["max_on_s"], secs)
+            x["last_off"] = ev.wall
+            d = self._day(p, ev.wall)
+            sess = d.setdefault("sess", [0, 0.0, 0.0])
+            sess[0] += 1
+            sess[1] += secs
+            sess[2] = max(sess[2], secs)
+            self.dirty = True
 
     def flush(self, mono: float, wall: float) -> None:
         """켜져 있는 핀의 시간을 지금까지 더한다 (읽기·저장 전에)."""
@@ -200,6 +231,56 @@ class PinStats:
             p = self.pins.get(name)
             return dict(p.totals) if p else {m: 0.0 for m in METRICS}
 
+    def extra(self, name: str) -> dict:
+        """처음부터의 켜짐 세션 통계 (_empty_extra 모양)."""
+        with self._lock:
+            p = self.pins.get(name)
+            return dict(p.extra) if p else _empty_extra()
+
+    def session_open(self, name: str) -> float | None:
+        """지금 켜짐 세션이 시작된 monotonic (꺼져 있으면 None)."""
+        with self._lock:
+            p = self.pins.get(name)
+            return p.sess_from if p else None
+
+    def day_sessions(self, name: str, wall: float, n: int = 1) -> tuple[int, float, float]:
+        """최근 n일 끝난 켜짐 세션 (횟수, 합계 초, 최장 초)."""
+        base = datetime.fromtimestamp(wall)
+        cnt, tot, mx = 0, 0.0, 0.0
+        with self._lock:
+            p = self.pins.get(name)
+            if not p:
+                return 0, 0.0, 0.0
+            for i in range(n):
+                d = p.days.get((base - timedelta(days=i)).strftime("%Y-%m-%d"))
+                if d and "sess" in d:
+                    c, t, m = d["sess"]
+                    cnt, tot, mx = cnt + int(c), tot + float(t), max(mx, float(m))
+        return cnt, tot, mx
+
+    def busiest_hour(self, name: str, wall: float, metric: str = "changes", n: int = 7) -> tuple[int, float]:
+        """최근 n일을 시간대(0~23)별로 더했을 때 가장 바쁜 시간과 그 값."""
+        base = datetime.fromtimestamp(wall)
+        acc = [0.0] * 24
+        for i in range(n):
+            for h, val in enumerate(self.hours(name, (base - timedelta(days=i)).strftime("%Y-%m-%d"), metric)):
+                acc[h] += val
+        best = max(range(24), key=lambda h: (acc[h], -h))
+        return best, acc[best]
+
+    def hour_profile(self, names: list[str], wall: float, metric: str = "changes", n: int = 7) -> list[list[float]]:
+        """핀 여러 개를 더한 n일 × 24시간 표 (오래된 날부터)."""
+        base = datetime.fromtimestamp(wall)
+        out = []
+        for i in range(n - 1, -1, -1):
+            key = (base - timedelta(days=i)).strftime("%Y-%m-%d")
+            row = [0.0] * 24
+            for nm in names:
+                for h, val in enumerate(self.hours(nm, key, metric)):
+                    row[h] += val
+            out.append(row)
+        return out
+
     def ranking(self, names: list[str], metric: str, wall: float, n_days: int) -> list[tuple[str, float]]:
         rows = [(nm, self.sum_days(nm, wall, n_days)[metric]) for nm in names]
         return sorted(rows, key=lambda r: (-r[1], r[0]))
@@ -207,16 +288,16 @@ class PinStats:
     def clear(self) -> None:
         with self._lock:
             for p in self.pins.values():
-                on = p.on_from
+                on, sess = p.on_from, p.sess_from
                 p.__init__()
-                p.on_from = on
+                p.on_from, p.sess_from = on, sess
             self.dirty = True
 
     # ── 저장 ──
     def to_json(self) -> dict:
         with self._lock:
             return {"version": 1, "pins": {
-                name: {"totals": p.totals, "days": p.days} for name, p in self.pins.items()}}
+                name: {"totals": p.totals, "days": p.days, "extra": p.extra} for name, p in self.pins.items()}}
 
     def save(self, path: Path) -> None:
         path = Path(path)
@@ -247,8 +328,19 @@ class PinStats:
                         h = day["h"]
                         if len(h) != 24 or any(len(r) != len(METRICS) for r in h):
                             raise ValueError
+                        sess = day.get("sess", [0, 0.0, 0.0])
+                        if not (isinstance(sess, list) and len(sess) == 3):
+                            sess = [0, 0.0, 0.0]
                         p.days[key] = {"h": [[float(x) for x in r] for r in h],
-                                       "src": {str(k): int(v) for k, v in day.get("src", {}).items()}}
+                                       "src": {str(k): int(v) for k, v in day.get("src", {}).items()},
+                                       "sess": [int(sess[0]), float(sess[1]), float(sess[2])]}
+                    ex = raw.get("extra")
+                    if isinstance(ex, dict):
+                        base = _empty_extra()
+                        for k in base:
+                            if isinstance(ex.get(k), (int, float)) and not isinstance(ex.get(k), bool):
+                                base[k] = type(base[k])(ex[k])
+                        p.extra = base
                     for old in sorted(p.days)[:-KEEP_DAYS]:
                         del p.days[old]
                 except (KeyError, TypeError, ValueError, AttributeError):

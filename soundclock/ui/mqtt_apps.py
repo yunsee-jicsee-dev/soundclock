@@ -436,12 +436,15 @@ class MqttBrokerScreen(MqttBits, ListScreen):
 def find_targets(svc) -> tuple[list, list]:
     """브로커 찾기: 먼저 물어볼 이름들, 훑을 망 [(주소, 접두 길이)]."""
     first = ["127.0.0.1"]
-    z = getattr(svc, "zero", None)
-    if z is not None and z.online:
-        if z.route is not None and z.route.host:
+    zs = getattr(svc, "zeros", None)
+    links = zs.links() if zs is not None else [getattr(svc, "zero", None)]
+    for z in links:                                      # 제로가 여럿이면 모두 (브로커는 어느 제로에나 있을 수 있다)
+        if z is None or not z.online:
+            continue
+        if z.route is not None and z.route.host and z.route.host not in first:
             first.append(z.route.host)
         ip = zero_lan_ip(z)
-        if ip:
+        if ip and ip not in first:
             first.append(ip)
     first.append("homeassistant.local")                  # Home Assistant OS의 Mosquitto 애드온
     ifaces = []

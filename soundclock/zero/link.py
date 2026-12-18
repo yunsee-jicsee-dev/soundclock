@@ -29,6 +29,8 @@ from ..net.jobs import Job
 from . import discover as disco
 from .proto import (AGENT_APP, CHUNK, DEAD_AFTER_S, DISCO_PORT, PING_EVERY_S, PORT, SIGNED_OPS, LineReader,
                     auth_mac, encode, new_nonce, new_token, req_sig, valid_code, welcome_mac)
+from .names import josa
+from .perf import point as perf_point
 from .store import PairStore
 
 log = logging.getLogger(__name__)
@@ -96,6 +98,9 @@ class ZeroLink:
         self._sock: socket.socket | None = None
         self._nonces = ("", "")                   # 이 연결의 (제로 nonce, Pi 4 nonce): 관리 요청 서명
         self.jobs_done: deque = deque(maxlen=20)  # 제로가 알려 준 끝난 작업 (job_done)
+        self.slot = 1                             # 제로 칸 번호 (ZeroFleet이 정한다)
+        self.taken: Callable[[str], int] | None = None    # 제로 id → 그 제로를 가진 다른 칸 (ZeroFleet)
+        self.perf: deque = deque(maxlen=150)      # (wall, status의 perf) 2초마다 → 5분 (성능 창)
 
     # ── 바깥에서 ──
     @property
@@ -329,11 +334,21 @@ class ZeroLink:
         self.found = found
         return found
 
+    def _ifaces_safe(self) -> list:
+        try:
+            return list(self.ifaces())
+        except OSError:
+            return []
+
     def pair(self, found: disco.Found, code: str, route: disco.Route | None = None) -> tuple:
         """6자리 코드로 짝을 맺는다. (ok, 사람이 읽을 말)."""
         if not valid_code(code):
             return False, "코드는 숫자 6자리예요"
-        routes = [route] if route else sorted(found.routes, key=lambda r: r.rank)
+        other = self.taken(found.id) if self.taken is not None else 0
+        if other:
+            return False, f"이 제로는 이미 제로 {other}{josa(other, '이에요', '예요')}"
+        amb = disco.shared_v4(self.found or [found], self._ifaces_safe())
+        routes = [route] if route else sorted(found.routes, key=lambda r: disco.route_key(r, amb))
         if not routes:
             return False, "제로 주소를 모르겠어요"
         last = "제로에 닿지 않아요"
@@ -360,6 +375,8 @@ class ZeroLink:
         hello = _recv_one(sock, reader)
         if hello.get("op") != "hello" or hello.get("app") != AGENT_APP:
             return False, "SOUND CLOCK 제로 에이전트가 아니에요"
+        if found.id and hello.get("id") != found.id:
+            raise ValueError("그 주소에서 다른 제로가 답했어요")   # 같은 주소를 쓰는 제로 두 대 → 다음 길로
         token, nonce = new_token(), new_nonce()
         sock.sendall(encode({"op": "pair", "code": code, "token": token, "nonce": nonce, "name": self.name}))
         reply = _recv_one(sock, reader)
@@ -404,6 +421,7 @@ class ZeroLink:
             self.problem = ""
             self.status = {}
             self.temps.clear()
+            self.perf.clear()
             self.wifi_switch = None
         self.kick()
         return True, msg
@@ -466,12 +484,15 @@ class ZeroLink:
         if self._better is not None:
             out.append(self._better)
             self._better = None
-        found = [f for f in self.discover(1.2) if f.id == self.store.id]
+        everyone = self.discover(1.2)
+        found = [f for f in everyone if f.id == self.store.id]
+        ifaces = None
         if found:
-            out += sorted(found[0].routes, key=lambda r: r.rank)
+            ifaces = self.ifaces()
+            amb = disco.shared_v4(everyone, ifaces)
+            out += sorted(found[0].routes, key=lambda r: disco.route_key(r, amb))
             if found[0].port and found[0].port != self.store.port:
                 self.store.remember("", port=found[0].port)
-        ifaces = None
         for a in self.store.addrs:
             if not any(r.ip == a for r in out):
                 ifaces = ifaces if ifaces is not None else self.ifaces()
@@ -647,11 +668,15 @@ class ZeroLink:
 
         def job():
             try:
-                found = [f for f in self.discover(1.0) if f.id == self.store.id]
-                if found and found[0].best is not None and found[0].best.rank < r.rank:
-                    log.info("제로로 가는 더 좋은 길: %s", found[0].best.path)
-                    self._better = found[0].best
-                    self._wake()
+                everyone = self.discover(1.0)
+                found = [f for f in everyone if f.id == self.store.id]
+                if found and found[0].routes:
+                    amb = disco.shared_v4(everyone, self._ifaces_safe())
+                    best = min(found[0].routes, key=lambda x: disco.route_key(x, amb))
+                    if disco.route_key(best, amb) < disco.route_key(r, amb):
+                        log.info("제로로 가는 더 좋은 길: %s", best.path)
+                        self._better = best
+                        self._wake()
             finally:
                 self._checking = False
         threading.Thread(target=job, name="soundclock-zero-better", daemon=True).start()
@@ -668,6 +693,7 @@ class ZeroLink:
             t = m.get("temp")
             if isinstance(t, (int, float)):
                 self.temps.append((self.wall(), float(t)))
+            self.perf.append((self.wall(), perf_point(m)))
             ws = m.get("wifi_switch")
             if isinstance(ws, dict) and ws != self.wifi_switch:
                 self._on_wifi_switch(ws)

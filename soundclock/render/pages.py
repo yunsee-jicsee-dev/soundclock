@@ -11,6 +11,7 @@ from .. import dsp
 from ..analysis import AnalysisFrame
 from ..config import State
 from ..i18n import strings
+from . import aa
 from .themes import Theme
 
 W, H = 160, 128
@@ -45,6 +46,7 @@ class View:
     now: float = 0.0                                   # monotonic (앱 화면의 시간 계산용)
     svc: object = None                                 # GPIO 묶음 등 (ui.base.Services)
     favorites: tuple = ()                              # 지금 즐겨찾기 칸들
+    knobs: dict = field(default_factory=dict)          # 설정 화면 스위치 손잡이: key → 0(꺼짐)~1(켜짐)
 
 
 def _faces(lang: str) -> tuple[tuple[str, int], tuple[str, int]]:
@@ -249,40 +251,57 @@ def _magic_eye(core, fonts, fb, v: View):
     _text(core, fonts, fb, f"{int(round(v.eye * 100))}%", W // 2, 108, small, t.fg, "center")
 
 
-def _settings_value(core, fonts, fb, v: View, key: str, y: int, color: int, clip: tuple[int, int]):
-    """값 글자. 바뀌는 중이면 예전 값은 위로 빠지고 새 값이 아래에서 올라온다."""
+def _settings_value(core, fonts, fb, v: View, key: str, y: int, color: int, clip: tuple[int, int],
+                    under: tuple[float, float] | None = None):
+    """값 글자. 바뀌는 중이면 예전 값은 위로 빠지고 새 값이 아래에서 올라온다.
+    under=(막대 y, 높이)면 막대가 덮은 만큼만 그린다 (뒤집힌 색 칠하기)."""
     ui, _ = _faces(v.lang)
+
+    def put(text, ty):
+        if under is None:
+            _text(core, fonts, fb, text, 152, ty, ui, color, "right", clip=clip)
+        else:
+            aa.text_cover(core, fonts, fb, text, 152, ty, ui, color, under[0], under[1], "right", clip)
+
     new = setting_value_text(key, v.state, v.lang)
     roll = v.rolls.get(key)
     if roll is None:
-        _text(core, fonts, fb, new, 152, y, ui, color, "right", clip=clip)
+        put(new, y)
         return
     old, p = roll
     e = _ease_out(p)
-    _text(core, fonts, fb, old, 152, int(round(y - e * ROW_H)), ui, color, "right", clip=clip)
-    _text(core, fonts, fb, new, 152, int(round(y + (1 - e) * ROW_H)), ui, color, "right", clip=clip)
+    put(old, int(round(y - e * ROW_H)))
+    put(new, int(round(y + (1 - e) * ROW_H)))
 
 
 def _settings(core, fonts, fb, v: View):
+    """설정 5줄. 선택 막대는 1/8칸까지 미끄러지고(스프링), 막대 밑 글자는 덮인 만큼만 뒤집힌다.
+    켜고 끄는 줄(v.knobs)은 글자 대신 알약 스위치."""
     t = v.theme
     s = strings(v.lang)
     ui, _ = _faces(v.lang)
     sel = v.settings_sel if v.sel_y is None else v.sel_y
-    hy = int(round(ROW_Y0 + sel * ROW_H)) - HL_PAD
+    hy = ROW_Y0 + sel * ROW_H - HL_PAD
     rows = [(i, key, ROW_Y0 + i * ROW_H) for i, key in enumerate(SETTINGS_ITEMS)]
     for i, key, y in rows:                               # 1) 평소 색
         band = (y - HL_PAD, y - HL_PAD + HL_H)
         _text(core, fonts, fb, s["settings"][i], 8, y, ui, t.fg, clip=band)
-        _settings_value(core, fonts, fb, v, key, y, t.accent, band)
-    core.fill_rect(fb, 4, hy, 152, HL_H, t.fg)           # 2) 미끄러지는 선택 막대
+        if key not in v.knobs:
+            _settings_value(core, fonts, fb, v, key, y, t.accent, band)
+    aa.slide_bar(core, fb, 4, hy, 152, HL_H, t.fg, cut=False)          # 2) 미끄러지는 선택 막대
     if v.flash > 0:
-        core.blend_rect(fb, 4, hy, 152, HL_H, t.accent, int(round(v.flash * 255)))
-    for i, key, y in rows:                               # 3) 막대가 덮은 부분만 뒤집힌 색으로
-        y0, y1 = max(y - HL_PAD, hy), min(y - HL_PAD + HL_H, hy + HL_H)
-        if y0 >= y1:
+        aa.slide_bar(core, fb, 4, hy, 152, HL_H, t.accent, cut=False, alpha=int(round(v.flash * 255)))
+    for i, key, y in rows:                               # 3) 막대가 덮은 만큼만 뒤집힌 색으로
+        band = (y - HL_PAD, y - HL_PAD + HL_H)
+        if band[1] <= hy or band[0] >= hy + HL_H:
             continue
-        _text(core, fonts, fb, s["settings"][i], 8, y, ui, t.bg, clip=(y0, y1))
-        _settings_value(core, fonts, fb, v, key, y, t.bg, (y0, y1))
+        aa.text_cover(core, fonts, fb, s["settings"][i], 8, y, ui, t.bg, hy, HL_H, clip=band)
+        if key not in v.knobs:
+            _settings_value(core, fonts, fb, v, key, y, t.bg, band, under=(hy, HL_H))
+    for i, key, y in rows:                               # 4) 스위치 (손잡이는 스프링)
+        if key in v.knobs:
+            on_bar = abs((y - HL_PAD + HL_H / 2.0) - (hy + HL_H / 2.0)) < HL_H / 2.0
+            aa.switch(core, fb, 152 - aa.SWITCH_W, y, v.knobs[key], t, on_bar)
 
 
 _PAGES = (_clock, _freq, _spectrum, _magic_eye, _settings)

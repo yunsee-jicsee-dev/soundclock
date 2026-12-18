@@ -13,10 +13,14 @@ from .net.monitor import NetEvent, NetMonitor
 from .net.sysnet import Iface
 from .net.usb import Disk, Part, UsbDev
 from .zero.discover import Found, Route
+from .zero.fleet import ZeroFleet
 from .zero.link import NOT_ONLINE, ZeroLink
+from .zero.perf import point as perf_point
 
 ZERO_ID = "a1b2c3d4e5f60718"
 ZERO_TOKEN = "ab" * 32
+ZERO2_ID = "b2c3d4e5f6071829"            # 데모 제로 2 (제로 여러 대, 3.3)
+ZERO2_TOKEN = "cd" * 32
 
 
 def zero_pinctrl_text(levels: dict[int, bool] | None = None) -> str:
@@ -32,7 +36,7 @@ def zero_pinctrl_text(levels: dict[int, bool] | None = None) -> str:
 DEMO_ADMIN_OPS = ("job_start", "job_poll", "job_cancel", "job_list", "apt_search", "apt_upgradable", "pip_list",
                   "svc_list", "svc_info", "svc_do", "logs", "ssh_info", "ssh_set", "ssh_key_add", "ssh_key_del", "ls",
                   "file_get", "file_put", "update_begin", "update_chunk", "update_commit", "camera", "speed", "about")
-DEMO_CAPS = ["sign", "jobs", "pkg", "svc", "logs", "ssh", "files", "update", "camera", "speed", "about"]
+DEMO_CAPS = ["sign", "jobs", "pkg", "svc", "logs", "ssh", "files", "update", "camera", "speed", "about", "perf"]
 APT_LINES = ["$ apt-get update", "Hit:1 http://deb.debian.org/debian trixie InRelease",
              "Get:2 http://archive.raspberrypi.com/debian trixie InRelease [55.0 kB]", "Fetched 55.0 kB in 1s (48.2 kB/s)",
              "Reading package lists...", "$ apt-get install htop", "Reading package lists...",
@@ -231,44 +235,86 @@ def demo_replies() -> dict:
     }
 
 
+def _wave(i: int, period: float, phase: float = 0.0) -> float:
+    import math
+    return 0.5 + 0.5 * math.sin(i * 2 * math.pi / period + phase)
+
+
+def demo_perf(busy: float, i: int) -> dict:
+    """에이전트 2.1의 perf 모양 (코어 4개가 다르게 움직인다)."""
+    cores = [round(min(100.0, 3 + busy * 70 * _wave(i, 37, k * 1.7) + 9 * _wave(i, 11, k) + (k == 0) * 6), 1)
+             for k in range(4)]
+    return {"cores": cores, "mhz": 600 + int(400 * _wave(i, 29)), "max_mhz": 1000,
+            "mem": {"total": 427, "avail": 299 - int(busy * 120), "cached": 141, "swap": [12, 99]},
+            "disk": {"total": 29.1, "used": 6.4, "r": int(9000 * _wave(i, 17) * (0.3 + busy)),
+                     "w": int(42000 * _wave(i, 23, 1.0) ** 6 * (0.2 + busy)), "busy": round(4 + 30 * busy * _wave(i, 23), 1),
+                     "dev": "mmcblk0"},
+            "net": {"wlan0": [int(2400 + 90000 * busy * _wave(i, 41)), int(1100 + 30000 * busy * _wave(i, 41, 2))],
+                    "usb0": [int(800 + 1500 * _wave(i, 7)), int(1500 + 2600 * _wave(i, 9))]},
+            "procs": 118 + int(busy * 20), "threads": 164 + int(busy * 40)}
+
+
+def demo_status(busy: float, i: int, detail: bool = True) -> dict:
+    perf = demo_perf(busy, i)
+    cpu = round(sum(perf["cores"]) / 4, 1)
+    st = {"cpu": cpu, "mem": [427 - perf["mem"]["avail"], 427],
+          "temp": round(46.0 + busy * 12 + cpu * 0.08 + (i % 23) * 0.05, 1)}
+    if detail:
+        st["perf"] = perf
+    return st
+
+
 class DemoZero(ZeroLink):
     """연결 스레드 없이 "붙어 있는" 제로. requests·sent·kicks로 무엇을 했는지 볼 수 있다."""
 
     def __init__(self, store, online: bool = True, paired: bool = True, clock=time.monotonic, wall=time.time,
-                 found: list | None = None):
+                 found: list | None = None, zid: str = ZERO_ID, host: str = "zero2w", token: str = ZERO_TOKEN,
+                 route: Route | None = None, lan_ip: str = "192.168.0.42", busy: float = 0.0):
         super().__init__(store, name="pi4", run=lambda argv, timeout=10.0: (127, "", ""),
                          probe=lambda **kw: list(self.demo_found), ifaces=lambda: [], clock=clock, wall=wall)
         self.jobs = DemoJobs()
         self.replies = demo_replies()
         self.replies.update(demo_admin_replies(self.jobs))
-        self.agent = "2.0"                    # "1.0"이면 예전 에이전트처럼 (관리 기능 없음)
+        self.agent = "2.1"                    # "1.0"이면 예전 에이전트처럼 (관리 기능 없음), "2.0"이면 성능 자세히 없음
         self.admin_on = True
         self.requests: list = []
         self.sent: list = []
         self.kicks = 0
+        self.demo_id, self.demo_host, self.demo_lan = zid, host, lan_ip
+        self.demo_route = route or Route("10.12.194.1", 0, "usb0", "usb")
+        self.busy = busy                      # 성능 그래프를 얼마나 바쁘게 (0~1, 갤러리용)
         self.demo_found = found if found is not None else [
-            Found(ZERO_ID, "zero2w", "Raspberry Pi Zero 2 W Rev 1.0", True, 47811, "1.0",
-                  [Route("10.12.194.1", 0, "usb0", "usb"), Route("192.168.0.42", 0, "wlan0", "wifi")])]
+            Found(zid, host, "Raspberry Pi Zero 2 W Rev 1.0", True, 47811, "1.0",
+                  [self.demo_route, Route(lan_ip, 0, "wlan0", "wifi")])]
         if paired:
-            store.set_pair(ZERO_ID, ZERO_TOKEN, "zero2w", "Raspberry Pi Zero 2 W Rev 1.0", 47811, "10.12.194.1")
+            store.set_pair(zid, token, host, "Raspberry Pi Zero 2 W Rev 1.0", 47811,
+                           "" if self.demo_route.v6 else self.demo_route.ip)
         self.set_online(online)
 
     def set_online(self, online: bool) -> None:
         self.online = online
         self.since = self.clock()
         if online:
-            self.route = Route("10.12.194.1", 0, "usb0", "usb")
-            self.hello = {"host": "zero2w", "model": "Raspberry Pi Zero 2 W Rev 1.0", "gpio": True, "ver": self.agent,
-                          "id": ZERO_ID}
+            self.route = self.demo_route
+            self.hello = {"host": self.demo_host, "model": "Raspberry Pi Zero 2 W Rev 1.0", "gpio": True,
+                          "ver": self.agent, "id": self.demo_id}
             if self.agent != "1.0":
-                self.hello.update(caps=list(DEMO_CAPS), admin=self.admin_on)
-            self.status = {"temp": 47.2, "cpu": 6.5, "mem": [128, 427], "up": 9240, "load": 0.12,
-                           "throttled": 0x50000, "gpio": True, "ips": {"usb0": "10.12.194.1"},
+                caps = [c for c in DEMO_CAPS if c != "perf" or self.agent >= "2.1"]
+                self.hello.update(caps=caps, admin=self.admin_on)
+            b = self.busy
+            self.status = {"temp": round(47.2 + b * 12, 1), "cpu": round(6.5 + b * 50, 1),
+                           "mem": [128 + int(b * 120), 427], "up": 9240, "load": round(0.12 + b * 1.5, 2),
+                           "throttled": 0x50000, "gpio": True,
+                           "ips": {"usb0": "10.12.194.1"},
                            "wifi": {"if": "wlan0", "q": 52, "dbm": -58, "ssid": "HomeWiFi"}}
+            if self.agent >= "2.1":
+                self.status["perf"] = demo_perf(b, 149)
             self.latency_ms = 3.2
             now = self.wall()
-            self.temps = deque(((now - (150 - i) * 2, 46.0 + (i % 23) * 0.12 + (i // 50) * 0.6) for i in range(150)),
-                               maxlen=150)
+            self.temps = deque(((now - (150 - i) * 2, 46.0 + b * 12 + (i % 23) * 0.12 + (i // 50) * 0.6)
+                                for i in range(150)), maxlen=150)
+            self.perf = deque(((now - (150 - i) * 2, perf_point(demo_status(b, i, self.agent >= "2.1")))
+                               for i in range(150)), maxlen=150)
             self.problem = ""
         else:
             self.route = None
@@ -303,12 +349,35 @@ class DemoZero(ZeroLink):
         return r if r is not None else (False, "모르는 명령")
 
     def pair(self, found, code: str, route=None) -> tuple:
+        other = self.taken(found.id) if self.taken is not None else 0
+        if other:
+            from .zero.names import josa
+            return False, f"이 제로는 이미 제로 {other}{josa(other, '이에요', '예요')}"
         if code != "123456":
             return False, "코드가 달라요 (남은 기회 4번)"
         self.store.set_pair(found.id, ZERO_TOKEN, found.host, found.model, found.port, "10.12.194.1")
         self.denied = False
         self.kick()
         return True, "짝을 맺었어요"
+
+
+def demo_fleet(folder, count: int = 2, clock=time.monotonic, wall=time.time, online2: bool = True,
+               paired2: bool = True) -> ZeroFleet:
+    """제로 두 대 (갤러리·시험): 제로 1은 USB(IPv4), 제로 2는 USB 두 번째 포트(IPv6 링크 로컬)."""
+    from pathlib import Path
+    from .zero.fleet import slot_path
+    from .zero.store import PairStore
+    base = Path(folder) / "zero.json"
+    z1 = DemoZero(PairStore(slot_path(1, base)), clock=clock, wall=wall, busy=0.3)
+    z2 = DemoZero(PairStore(slot_path(2, base)), online=online2, paired=paired2, clock=clock, wall=wall,
+                  zid=ZERO2_ID, host="zero2w-b", token=ZERO2_TOKEN,
+                  route=Route("fe80::2c3d:4eff:fe5f:6071", 5, "usb1", "usb"), lan_ip="192.168.0.43", busy=0.6)
+    found = z1.demo_found + z2.demo_found
+    z1.demo_found = z2.demo_found = found
+    return ZeroFleet({1: z1, 2: z2}, count=count,
+                     factory=lambda slot: DemoZero(PairStore(slot_path(slot, base)), online=False, paired=False,
+                                                   clock=clock, wall=wall, zid=f"c{slot}d4e5f607182930"[:16],
+                                                   host=f"zero{slot}"))
 
 
 def demo_net(clock=time.monotonic, wall=time.time, hijack: bool = False) -> NetMonitor:

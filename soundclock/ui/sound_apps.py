@@ -104,6 +104,13 @@ class NotesApp(SoundScreen):
 
 # ── 멜로디 명령 ───────────────────────────────────────────────────────
 
+def heard_notes(listen, now: float, window: float = 3.0) -> list:
+    """최근 window초 안에 들은 음 (오래된 것부터)."""
+    if listen is None:
+        return []
+    return [n for n, ts in list(listen.recent) if now - ts < window]   # 분석 스레드가 채운다: 복사 먼저
+
+
 class MelodyApp(SoundScreen):
     """배운 멜로디(연결) 목록 + "새 멜로디 배우기". 위에 방금 들은 음 줄."""
     app_id = "melody"
@@ -149,7 +156,7 @@ class MelodyApp(SoundScreen):
     def render(self, fb, v):
         t = v.theme
         _, small = _faces(v.lang)
-        heard = [n for n, ts in (self.listen.recent if self.listen else []) if v.now - ts < 3.0]
+        heard = heard_notes(self.listen, v.now)
         line = " ".join(note_text(n, v.lang) for n in heard[-6:]) or KO_ZH(v.lang, "휘파람으로 짧게 2~5음", "用口哨吹 2~5 个短音")
         _text(self.core, self.fonts, fb, line, W // 2, 16, small, t.accent if heard else t.dim, "center")
         from ..binds import action_text
@@ -483,6 +490,7 @@ class MorseSend(FormScreen):
 class SoundSettings(FormScreen):
     """설정 → 소리 설정: 스피커 음량, 소리 명령, 박수, 비밀 박자 감도, 모스."""
     app_id = "soundset"
+    METERS = ("volume", "clap_db", "knock_db", "morse_wpm")
 
     def __init__(self, core, fonts, svc):
         super().__init__(core, fonts, svc, {})
@@ -518,7 +526,8 @@ class SoundSettings(FormScreen):
                 Field("clap_on", KO_ZH(lang, "박수 명령", "拍手命令"), onoff),
                 Field("clap_db", KO_ZH(lang, "박수 감도", "拍手灵敏度"), [(float(d), str(int(32 - d))) for d in range(24, 7, -1)]),
                 Field("knock_db", KO_ZH(lang, "두드림 감도", "敲击灵敏度"), [(float(d), str(int(32 - d))) for d in range(24, 7, -1)]),
-                Field("morse_wpm", KO_ZH(lang, "모스 속도", "摩尔斯速度"), [(n, f"{n} WPM") for n in range(5, 26)]),
+                Field("morse_wpm", KO_ZH(lang, "모스 속도", "摩尔斯速度"),       # 중국어 이름이 길어 값은 붙여 쓴다
+                      [(n, KO_ZH(lang, f"{n} WPM", f"{n}WPM")) for n in range(5, 26)]),
                 Field("morse_type", KO_ZH(lang, "모스 타이핑", "摩尔斯打字"), onoff)]
 
     def save(self, v):

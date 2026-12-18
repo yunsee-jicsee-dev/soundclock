@@ -5,12 +5,15 @@
 """
 from __future__ import annotations
 
+import dataclasses
+
 from ..gpio.pinctrl import parse_pinctrl
 from ..net import nm
 from ..net.text import msg, throttle_text  # noqa: F401 (throttle_text: 이 화면들이 쓴다)
 from ..render.pages import W, _faces, _text
-from ..zero.backend import ZERO_LOCKED, is_zero
+from ..zero.backend import ZERO_LOCKED, is_zero, zero_slot
 from ..zero.discover import path_text
+from ..zero.names import josa, slotify
 from . import fmt
 from .base import ListView, Outcome, Row, Screen, tr
 from .form import delete_via
@@ -48,12 +51,52 @@ def wifi_error(text: str, lang: str) -> str:
     return msg(t, lang)[:60]
 
 
+
+def slot_svc(svc, slot: int):
+    """제로 N의 화면이 쓸 Services (zero = 제로 N의 연결, zslot = N). slot 0이면 그대로."""
+    if not slot or svc is None:
+        return svc
+    zs = getattr(svc, "zeros", None)
+    z = zs.link(slot) if zs is not None else (svc.zero if slot == 1 else None)
+    return dataclasses.replace(svc, zero=z, zslot=slot)
+
+
 class ZeroBits:
-    """제로 화면들이 같이 쓰는 것: 연결·네트워크 감시와, 쓸 수 없을 때의 안내."""
+    """제로 화면들이 같이 쓰는 것: 연결·네트워크 감시와, 쓸 수 없을 때의 안내.
+
+    제로가 여러 대면 화면마다 맡은 칸이 있다 (svc.zslot, 없으면 1). svc.zero는 그 칸의 연결.
+    """
 
     @property
     def zero(self):
         return getattr(self.svc, "zero", None) if self.svc is not None else None
+
+    @property
+    def zeros(self):
+        return getattr(self.svc, "zeros", None) if self.svc is not None else None
+
+    @property
+    def slot(self) -> int:
+        """이 화면이 맡은 제로 칸 (1~4)."""
+        return int(getattr(self.svc, "zslot", 0) or 0) or 1 if self.svc is not None else 1
+
+    @property
+    def multi(self) -> bool:
+        zs = self.zeros
+        return zs is not None and zs.multi
+
+    def slot_id(self, app_id: str) -> str:
+        """같은 칸의 다른 앱 id ("zstatus" → 칸이 정해져 있으면 "zstatus@2")."""
+        n = int(getattr(self.svc, "zslot", 0) or 0) if self.svc is not None else 0
+        return f"{app_id}@{n}" if n else app_id
+
+    def zname(self, text: str, lang: str) -> str:
+        """맨 앞 "제로"를 칸 번호와 함께 ("제로가 …" → "제로 2가 …"). 한 대면 그대로."""
+        return slotify(text, self.slot, lang) if self.multi else text
+
+    def mine(self, name: str) -> bool:
+        """이 칸 제로의 핀인지 (zero.이름 = 제로 1, zero2.이름 = 제로 2)."""
+        return is_zero(name) and zero_slot(name) == self.slot
 
     @property
     def net(self):
@@ -61,21 +104,31 @@ class ZeroBits:
 
     def zero_problem(self, lang: str, need_online: bool = True) -> tuple[str, str] | None:
         """(제목, 할 일) 또는 None (쓸 수 있음)."""
-        z = self.zero
+        return self.link_problem(self.zero, self.slot, lang, need_online)
+
+    def link_problem(self, z, n: int, lang: str, need_online: bool = True) -> tuple[str, str] | None:
+        """제로 n번 칸의 연결 z를 쓸 수 없는 까닭 (성능 창처럼 여러 제로를 한 화면에서 볼 때)."""
+        multi = self.multi
+        where = (KO_ZH(lang, f"제로 → 제로 {n} → 제로 연결", f"Zero → Zero {n} → 连接 Zero") if multi
+                 else KO_ZH(lang, "제로 → 제로 연결", "Zero → 连接 Zero"))
         if z is None:
-            return (KO_ZH(lang, "제로 연결을 못 써요", "无法使用 Zero 连接"),
+            return (KO_ZH(lang, f"제로 {n} 연결을 못 써요", f"无法使用 Zero {n} 连接") if multi
+                    else KO_ZH(lang, "제로 연결을 못 써요", "无法使用 Zero 连接"),
                     KO_ZH(lang, "프로그램을 다시 켜 보세요", "请重启程序"))
         if not z.paired:
-            return (KO_ZH(lang, "짝을 맺은 제로가 없어요", "还没有配对的 Zero"),
-                    KO_ZH(lang, "제로 → 제로 연결 → 찾기 · 짝 맺기", "Zero → 连接 Zero → 寻找 · 配对"))
+            title = (KO_ZH(lang, f"제로 {n}{josa(n, '과', '와')} 짝을 안 맺었어요", f"Zero {n} 还没有配对") if multi
+                     else KO_ZH(lang, "짝을 맺은 제로가 없어요", "还没有配对的 Zero"))
+            return title, where + KO_ZH(lang, " → 찾기 · 짝 맺기", " → 寻找 · 配对")
         if not z.enabled:
             return (KO_ZH(lang, "제로 연결을 꺼 뒀어요", "Zero 连接已关闭"),
-                    KO_ZH(lang, "제로 → 제로 연결에서 켜요", "在 Zero → 连接 Zero 里打开"))
+                    KO_ZH(lang, f"{where}에서 켜요", f"在 {where} 里打开"))
         if need_online and not z.online:
             why = msg(z.problem, lang) if z.problem else KO_ZH(lang, "연결 중", "连接中")
-            return (z.state_text(lang) if z.denied else why,
-                    KO_ZH(lang, "제로 전원과 케이블(데이터 포트)을 확인하세요",
-                          "请检查 Zero 电源和数据线 (USB 数据口)"))
+            tip = (KO_ZH(lang, f"제로 {n} 전원과 케이블(데이터 포트)을 확인하세요",
+                         f"请检查 Zero {n} 电源和数据线 (USB 数据口)") if multi
+                   else KO_ZH(lang, "제로 전원과 케이블(데이터 포트)을 확인하세요", "请检查 Zero 电源和数据线 (USB 数据口)"))
+            state = slotify(z.state_text(lang), n, lang) if multi else z.state_text(lang)
+            return (state if z.denied else why), tip
         return None
 
     def draw_problem(self, fb, v, need_online: bool = True) -> bool:
@@ -207,7 +260,7 @@ class ZConnectApp(ListScreen):
         if z is None:
             return None
         if key == "state":
-            return Outcome(push="zstatus") if z.paired else None
+            return Outcome(push=self.slot_id("zstatus")) if z.paired else None
         if key == "on":
             on = not v.state.zero_on
             return Outcome(setting=_setting("zero_on", on),
@@ -600,7 +653,7 @@ class ZPinsApp(ZeroScreen):
 
     def _names(self) -> list[str]:
         hub = self.hub
-        return [n for n in hub.gpio.names if is_zero(n)] if hub is not None else []
+        return [n for n in hub.gpio.names if self.mine(n)] if hub is not None else []
 
     def corner(self, v):
         z = self.zero
@@ -624,7 +677,8 @@ class ZPinsApp(ZeroScreen):
         from .edit_apps import PinEdit
         if self.list.sel >= len(names):                  # "+ 새 제로 핀"
             if base in ("enter", "right"):
-                return Outcome(push=PinEdit(self.core, self.fonts, self.svc, None, v.lang, dev="zero"))
+                dev = "zero" if self.slot <= 1 else f"zero{self.slot}"
+                return Outcome(push=PinEdit(self.core, self.fonts, self.svc, None, v.lang, dev=dev))
             return None
         name = names[self.list.sel]
         if base == "del":
@@ -638,8 +692,8 @@ class ZPinsApp(ZeroScreen):
             if err:
                 return Outcome(toast=(spec.title, err))
             if not hub.gpio.remote_online(name):
-                return Outcome(toast=(spec.title, KO_ZH(v.lang, "제로가 끊겨 있어요 · 연결되면 맞춰요",
-                                                        "Zero 已断开 · 连上后同步")))
+                return Outcome(toast=(spec.title, self.zname(KO_ZH(v.lang, "제로가 끊겨 있어요 · 연결되면 맞춰요",
+                                                                   "Zero 已断开 · 连上后同步"), v.lang)))
         return None
 
     def tick(self, dt, v):
@@ -680,7 +734,7 @@ class ZPinMapApp(ZeroBits, PinMapApp):
         hub = self.hub
         if hub is None:
             return {}
-        return {hub.gpio.spec(n).pin: n for n in hub.gpio.names if is_zero(n)}
+        return {hub.gpio.spec(n).pin: n for n in hub.gpio.names if self.mine(n)}
 
     def _locked(self) -> dict:
         return dict(ZERO_LOCKED)

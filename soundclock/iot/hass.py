@@ -30,6 +30,8 @@ import time
 import zlib
 
 from .. import __version__
+from ..zero.backend import zero_slot
+from ..zero.fleet import ZeroFleet
 from .mqtt import MqttClient
 
 log = logging.getLogger(__name__)
@@ -93,6 +95,17 @@ def parse_pin_cmd(mode: str, payload: str, level: bool = False) -> str | None:
             "TRUE": "on", "FALSE": "off"}.get(u)
 
 
+def zdev(slot: int) -> str:
+    """제로 칸 → HA 기기 열쇠·주제 이름 (1 → "zero": 3.2까지와 같다, 2 → "zero2")."""
+    return "zero" if slot <= 1 else f"zero{int(slot)}"
+
+
+def zdev_slot(key: str) -> int:
+    """"zero" → 1, "zero2" → 2, 그 밖 → 0."""
+    m = re.match(r"^zero([2-4])?$", key or "")
+    return 0 if m is None else int(m.group(1) or 1)
+
+
 def zero_lan_ip(zero) -> str:
     """제로의 집 네트워크 주소 (HA가 붙을 주소): wlan0 → eth0 → 그 밖 (USB 쪽은 뺀다)."""
     st = getattr(zero, "status", None) or {}
@@ -113,7 +126,8 @@ class HassBridge:
                  client_factory=MqttClient, clock=time.monotonic, wall=time.time, read_temp=None,
                  hostname: str = ""):
         self.store = store
-        self.hub, self.zero, self.net = hub, zero, net
+        self.hub, self.net = hub, net
+        self.zeros = ZeroFleet.of(zero)     # 제로 여러 대 (제로마다 HA 기기 하나)
         self.lang = lang or (lambda: "ko")
         self.notify = notify or (lambda title, body: None)
         self.client_factory = client_factory
@@ -131,9 +145,9 @@ class HassBridge:
         self._sent: dict = {}               # 주제 → 마지막 보낸 내용 (retain 상태)
         self._next: dict = {}               # 일 → 다음 시각
         self._sig = None                    # 마지막으로 알린 때의 핀·장면·말 …
-        self._w1: dict = {}                 # 1-Wire id → °C (제로)
-        self._w1_busy = False
-        self._zero_ver = ""
+        self._w1s: dict = {}                # 제로 칸 → {1-Wire id → °C}
+        self._w1_busy: set = set()          # 1-Wire를 읽는 중인 제로 칸
+        self._zero_vers: dict = {}          # 제로 칸 → 에이전트 버전 (끊겨도 기억)
         self._reconf = True
         self._forget = False
         self._wake = threading.Event()
@@ -150,6 +164,27 @@ class HassBridge:
     @property
     def node(self) -> str:
         return self._node
+
+    @property
+    def zero(self):
+        """제로 1 (브로커를 만드는 제로 · 예전 이름)."""
+        return self.zeros.link(1) if self.zeros is not None else None
+
+    @property
+    def _w1(self) -> dict:                  # 제로 1의 1-Wire (예전 이름)
+        return self._w1s.get(1, {})
+
+    @_w1.setter
+    def _w1(self, d: dict) -> None:
+        self._w1s[1] = dict(d)
+
+    def _zero_items(self) -> list:
+        """HA에 알릴 제로들 (쓰는 칸 가운데 짝 맺은 것)."""
+        return [(s, z) for s, z in self.zeros.items() if z.paired] if self.zeros is not None else []
+
+    def zeros_changed(self) -> None:
+        """제로 개수가 바뀌었다 → 다시 알린다."""
+        self.resend()
 
     @property
     def state(self) -> str:
@@ -317,13 +352,12 @@ class HassBridge:
                 if sp is not None:
                     pins.append((n, sp.mode, sp.title, sp.per_rev, sp.per_unit, sp.unit, gpio.is_remote(n)))
             scenes = [(n, sc.title) for n, sc in list(hub.scenes.scenes.items())]
-        z = self.zero
-        zero = None
-        if z is not None and z.paired:
-            self._zero_ver = z.agent_ver or self._zero_ver
-            zero = (z.store.hostname, z.store.model, self._zero_ver)
-        return (self.lang(), self.store.discovery, tuple(pins), tuple(scenes), zero, tuple(sorted(self._w1)),
-                self.net is not None)
+        zeros = []
+        for slot, z in self._zero_items():
+            self._zero_vers[slot] = z.agent_ver or self._zero_vers.get(slot, "")
+            zeros.append((slot, z.store.hostname, z.store.model, self._zero_vers[slot],
+                          tuple(sorted(self._w1s.get(slot, {})))))
+        return (self.lang(), self.store.discovery, tuple(pins), tuple(scenes), tuple(zeros), self.net is not None)
 
     def entities(self) -> list[dict]:
         """알릴 것들: [{comp, oid, name, dev(pi4|zero), avail(pi4|zero), cfg}]."""
@@ -343,7 +377,7 @@ class HassBridge:
                     continue
                 t = f"{r}/pin/{name}"
                 oid, title = pin_oid(name), sp.title
-                dev = "zero" if gpio.is_remote(name) else "pi4"
+                dev = zdev(zero_slot(name) or 1) if gpio.is_remote(name) else "pi4"
                 if sp.mode in ("out", "buzzer"):
                     add("switch", oid, title, dev, state_topic=f"{t}/state", command_topic=f"{t}/set",
                         icon="mdi:bullhorn" if sp.mode == "buzzer" else None)
@@ -382,23 +416,24 @@ class HassBridge:
             icon="mdi:console-line")
         add("sensor", "do_result", KO_ZH(lang, "동작 결과", "动作结果"), state_topic=f"{r}/do/result",
             entity_category="diagnostic", icon="mdi:message-reply-text")
-        z = self.zero
-        if z is not None and z.paired:
-            zt = f"{r}/zero"
-            add("binary_sensor", "zero_link", KO_ZH(lang, "연결", "连接"), "zero", "pi4",
-                state_topic=f"{r}/sensor/zero_link", device_class="connectivity")
-            add("sensor", "zero_temp", KO_ZH(lang, "CPU 온도", "CPU 温度"), "zero", state_topic=f"{zt}/temp",
+        for slot, z in self._zero_items():
+            d = zdev(slot)                   # 제로 1: "zero" (3.2까지와 같은 id·주제), 제로 2: "zero2" …
+            zt = f"{r}/{d}"
+            add("binary_sensor", f"{d}_link", KO_ZH(lang, "연결", "连接"), d, "pi4",
+                state_topic=f"{r}/sensor/{d}_link", device_class="connectivity")
+            add("sensor", f"{d}_temp", KO_ZH(lang, "CPU 온도", "CPU 温度"), d, state_topic=f"{zt}/temp",
                 device_class="temperature", unit_of_measurement="°C", state_class="measurement")
-            add("sensor", "zero_cpu", "CPU", "zero", state_topic=f"{zt}/cpu", unit_of_measurement="%",
+            add("sensor", f"{d}_cpu", "CPU", d, state_topic=f"{zt}/cpu", unit_of_measurement="%",
                 state_class="measurement", icon="mdi:cpu-64-bit")
-            add("sensor", "zero_mem", KO_ZH(lang, "메모리", "内存"), "zero", state_topic=f"{zt}/mem",
+            add("sensor", f"{d}_mem", KO_ZH(lang, "메모리", "内存"), d, state_topic=f"{zt}/mem",
                 unit_of_measurement="%", state_class="measurement", icon="mdi:memory")
-            add("sensor", "zero_wifi", "Wi-Fi", "zero", state_topic=f"{zt}/wifi", device_class="signal_strength",
+            add("sensor", f"{d}_wifi", "Wi-Fi", d, state_topic=f"{zt}/wifi", device_class="signal_strength",
                 unit_of_measurement="dBm", state_class="measurement", entity_category="diagnostic")
-            add("binary_sensor", "zero_undervolt", KO_ZH(lang, "전압 부족", "电压不足"), "zero",
+            add("binary_sensor", f"{d}_undervolt", KO_ZH(lang, "전압 부족", "电压不足"), d,
                 state_topic=f"{zt}/undervolt", device_class="problem", entity_category="diagnostic")
-            for wid in sorted(self._w1):
-                add("sensor", w1_oid(wid), f"1-Wire {wid[-6:]}", "zero", state_topic=f"{zt}/w1/{wid}",
+            pre = "" if slot <= 1 else f"{d}_"
+            for wid in sorted(self._w1s.get(slot, {})):
+                add("sensor", pre + w1_oid(wid), f"1-Wire {wid[-6:]}", d, state_topic=f"{zt}/w1/{wid}",
                     device_class="temperature", unit_of_measurement="°C", state_class="measurement")
         return out
 
@@ -408,22 +443,25 @@ class HassBridge:
     def _device(self, which: str) -> dict:
         pi = {"identifiers": [f"soundclock_{self._node}"], "name": f"SOUND CLOCK {self.hostname}"[:60],
               "manufacturer": "SOUND CLOCK", "model": "Raspberry Pi 4", "sw_version": __version__}
-        if which != "zero" or self.zero is None:
+        slot = zdev_slot(which)
+        z = self.zeros.link(slot) if slot and self.zeros is not None else None
+        if z is None:
             return pi
-        zs = self.zero.store
-        d = {"identifiers": [f"soundclock_{self._node}_zero"],
-             "name": f"SOUND CLOCK Zero {zs.hostname}".strip()[:60], "manufacturer": "SOUND CLOCK",
+        zs = z.store
+        name = "SOUND CLOCK Zero" + ("" if slot <= 1 else f" {slot}")
+        d = {"identifiers": [f"soundclock_{self._node}_{zdev(slot)}"],
+             "name": f"{name} {zs.hostname}".strip()[:60], "manufacturer": "SOUND CLOCK",
              "model": (zs.model or "Raspberry Pi Zero 2 W")[:60], "via_device": f"soundclock_{self._node}"}
-        if self._zero_ver:
-            d["sw_version"] = self._zero_ver
+        if self._zero_vers.get(slot):
+            d["sw_version"] = self._zero_vers[slot]
         return d
 
     def config(self, e: dict) -> dict:
         r = self._root
         cfg = {"name": e["name"], "unique_id": f"soundclock_{self._node}_{e['oid']}",
                "device": self._device(e["dev"]), "origin": {"name": "SOUND CLOCK", "sw_version": __version__}}
-        if e["avail"] == "zero":
-            cfg["availability"] = [{"topic": f"{r}/status"}, {"topic": f"{r}/zero/status"}]
+        if zdev_slot(e["avail"]):
+            cfg["availability"] = [{"topic": f"{r}/status"}, {"topic": f"{r}/{e['avail']}/status"}]
             cfg["availability_mode"] = "all"
         else:
             cfg["availability_topic"] = f"{r}/status"
@@ -441,10 +479,9 @@ class HassBridge:
                 c.publish(t, json.dumps(self.config(e), ensure_ascii=False, separators=(",", ":")), retain=True)
                 topics.append(t)
         keep = set(topics)
-        z = self.zero
-        hold_w1 = self.store.discovery and z is not None and z.paired
+        hold_w1 = self.store.discovery and bool(self._zero_items())
         old = list(self.store.published)
-        held = [t for t in old if t not in keep and hold_w1 and "/w1_" in t]   # 제로가 잠깐 없을 뿐일 수 있다
+        held = [t for t in old if t not in keep and hold_w1 and "w1_" in t]    # 제로가 잠깐 없을 뿐일 수 있다
         for t in old:
             if t not in keep and t not in held:
                 c.publish(t, "", retain=True)                                   # HA에서 지운다
@@ -523,16 +560,18 @@ class HassBridge:
         self._publish_zero(c, now)
 
     def _publish_zero(self, c, now: float) -> None:
-        z = self.zero
-        if z is None or not z.paired:
-            return
+        for slot, z in self._zero_items():
+            self._publish_one_zero(c, now, slot, z)
+
+    def _publish_one_zero(self, c, now: float, slot: int, z) -> None:
         r = self._root
-        zt = f"{r}/zero"
-        self._put(c, f"{r}/sensor/zero_link", on_off(z.online))
+        d = zdev(slot)
+        zt = f"{r}/{d}"
+        self._put(c, f"{r}/sensor/{d}_link", on_off(z.online))
         self._put(c, f"{zt}/status", "online" if z.online else "offline")
         if not z.online:
             return
-        if self._due("zero", now, ZERO_S):
+        if self._due(d, now, ZERO_S):
             st = z.status if isinstance(z.status, dict) else {}
             temp, cpu, mem = st.get("temp"), st.get("cpu"), st.get("mem")
             if isinstance(temp, (int, float)):
@@ -547,16 +586,17 @@ class HassBridge:
             thr = st.get("throttled")
             if isinstance(thr, int):
                 self._put(c, f"{zt}/undervolt", on_off(thr & 0x1))
-        for wid, temp in list(self._w1.items()):
+        for wid, temp in list(self._w1s.get(slot, {}).items()):
             if isinstance(temp, (int, float)):
                 self._put(c, f"{zt}/w1/{wid}", f"{temp:.1f}")
-        if not self._w1_busy and self._due("w1", now, W1_S):
-            self._w1_busy = True
-            threading.Thread(target=self._read_w1, name="soundclock-mqtt-w1", daemon=True).start()
+        if slot not in self._w1_busy and self._due(("w1" if slot <= 1 else f"w1_{d}"), now, W1_S):
+            self._w1_busy.add(slot)
+            threading.Thread(target=self._read_w1, args=(slot, z), name="soundclock-mqtt-w1", daemon=True).start()
 
-    def _read_w1(self) -> None:
+    def _read_w1(self, slot: int = 1, z=None) -> None:
+        z = z if z is not None else self.zero
         try:
-            ok, data = self.zero.request("onewire", 10.0)
+            ok, data = z.request("onewire", 10.0)
             if ok and isinstance(data, list):
                 found = {}
                 for d in data[:16]:
@@ -564,12 +604,12 @@ class HassBridge:
                                                                                           d["id"]):
                         found[d["id"]] = d.get("c")
                 if found:
-                    self._w1 = {**self._w1, **found}
+                    self._w1s = {**self._w1s, slot: {**self._w1s.get(slot, {}), **found}}
                     self._wake.set()
         except Exception:
             log.debug("1-Wire 읽기 실패", exc_info=True)
         finally:
-            self._w1_busy = False
+            self._w1_busy.discard(slot)
 
     # ── 명령 (MQTT 스레드) ──
     def _post(self, fn) -> bool:

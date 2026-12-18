@@ -5,11 +5,13 @@ SOURCE_NAMES = {
     "ko": {"lcd": "LCD", "note": "휘파람", "melody": "멜로디", "clap": "박수", "knock": "비밀 박자",
            "morse": "모스", "button": "입력", "schedule": "예약", "scene": "장면", "terminal": "터미널",
            "follow": "소리 따라", "fan": "팬", "blink": "깜빡이", "alarm": "알람", "auto_off": "자동 끄기",
-           "zero": "제로", "external": "바깥", "start": "시작", "end": "끝", "pulse": "펄스", "mqtt": "MQTT"},
+           "zero": "제로", "external": "바깥", "start": "시작", "end": "끝", "pulse": "펄스", "play": "연주",
+           "net": "연결", "mqtt": "MQTT"},
     "zh": {"lcd": "LCD", "note": "口哨", "melody": "旋律", "clap": "拍手", "knock": "暗号",
            "morse": "摩尔斯", "button": "输入", "schedule": "定时", "scene": "场景", "terminal": "终端",
            "follow": "跟随声音", "fan": "风扇", "blink": "闪烁", "alarm": "闹钟", "auto_off": "自动关闭",
-           "zero": "Zero", "external": "外部", "start": "启动", "end": "结束", "pulse": "脉冲", "mqtt": "MQTT"},
+           "zero": "Zero", "external": "外部", "start": "启动", "end": "结束", "pulse": "脉冲", "play": "演奏",
+           "net": "连接", "mqtt": "MQTT"},
 }
 
 MODE_NAMES = {

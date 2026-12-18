@@ -366,7 +366,7 @@ def _parse_scene(name: str, table, pins: dict[str, PinSpec], warns: list[str]) -
     for pin_name, value in raw_pins.items():
         spec = pins.get(pin_name)
         if spec is None:
-            if str(pin_name).startswith("zero."):
+            if re.match(r"^zero[2-4]?\.", str(pin_name)):
                 warns.append(f"scene.{name}: 제로 핀 '{pin_name}'은 config.toml 장면에 못 써요. LCD 장면에서 쓰세요.")
             else:
                 warns.append(f"scene.{name}: '{pin_name}'은 등록된 핀이 아니라서 빼요.")

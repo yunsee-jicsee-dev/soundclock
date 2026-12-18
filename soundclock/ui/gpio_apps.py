@@ -131,13 +131,14 @@ class PinDetail(GpioScreen):
     uses = frozenset({"left", "right", "up", "down", "enter", "zero", "del"})
     repeat = True
     wants_pinctrl = True
-    PAGES = 6
+    PAGES = 8
 
     def __init__(self, core, fonts, svc, name: str):
         super().__init__(core, fonts, svc)
         self.name = name
         self.page = 0
         self.src_days = 1
+        self.ev_top = 0
 
     def title(self, lang):
         spec = self.hub.gpio.spec(self.name) if self.hub else None
@@ -158,6 +159,8 @@ class PinDetail(GpioScreen):
             h.append(("OK", KO_ZH(lang, "오늘/7일", "今天/7天")))
         elif self.page == 5 and self._editable():
             h.append(("OK", KO_ZH(lang, "고치기", "编辑")))
+        elif self.page == 7:
+            h.append(("ud", KO_ZH(lang, "넘기기", "滚动")))
         return h
 
     def _editable(self) -> bool:
@@ -179,6 +182,10 @@ class PinDetail(GpioScreen):
             from .edit_apps import PinEdit
             return delete_via(PinEdit(self.core, self.fonts, self.svc, self.name, v.lang), v, pop=True)
         spec = self.hub.gpio.spec(self.name)
+        if self.page == 7 and base in ("up", "down"):
+            n = len(self._my_events())
+            self.ev_top = max(0, min(max(0, n - 6), self.ev_top + (-1 if base == "up" else 1)))
+            return None
         if self.page == 4 and base == "enter":
             self.src_days = 7 if self.src_days == 1 else 1
             return None
@@ -219,10 +226,90 @@ class PinDetail(GpioScreen):
                 self.no_gpio(fb, v)
             return
         self.hub.stats.flush(self.hub.clock(), self._wall(v))
-        [self._now, self._hour, self._heat, self._week, self._sources, self._setup][self.page](fb, v)
+        [self._now, self._hour, self._heat, self._week, self._sources, self._setup, self._sessions,
+         self._events_page][self.page](fb, v)
         # 쪽 점
+        x0 = W // 2 - (self.PAGES * 9 - 4) // 2
         for i in range(self.PAGES):
-            self.core.fill_rect(fb, 60 + i * 9, 113, 5, 2, v.theme.accent if i == self.page else v.theme.dim)
+            self.core.fill_rect(fb, x0 + i * 9, 113, 5, 2, v.theme.accent if i == self.page else v.theme.dim)
+
+    def _my_events(self) -> list:
+        return [e for e in reversed(list(self.hub.log.recent)) if e.name == self.name]   # 복사 먼저 (GPIO 스레드)
+
+    def _sessions(self, fb, v):
+        """7쪽: 켜짐 세션 — 몇 번 켜졌고 한 번에 얼마나 (평균·최장), 마지막 켜짐/꺼짐, 켜짐 비율."""
+        t = v.theme
+        ui, small = _faces(v.lang)
+        st, g = self.hub.stats, self.hub.gpio
+        wall = self._wall(v)
+        x = st.extra(self.name)
+        n1, s1, m1 = st.day_sessions(self.name, wall, 1)
+        n7, s7, m7 = st.day_sessions(self.name, wall, 7)
+        cur = st.session_open(self.name)
+        live = (self.hub.clock() - cur) if cur is not None else 0.0
+        today = st.sum_days(self.name, wall, 1)
+        midnight = datetime.fromtimestamp(wall).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        span = max(1.0, wall - midnight)
+        duty = min(100.0, today["on_s"] / span * 100.0)
+        press = g.spec(self.name).mode in ("in", "count")
+        head = KO_ZH(v.lang, "눌림 세션" if press else "켜짐 세션", "按下次数" if press else "开启次数")
+        _text(self.core, self.fonts, fb, head, 6, 16, small, t.fg)
+        if cur is not None:
+            _text(self.core, self.fonts, fb, KO_ZH(v.lang, f"● 지금 {fmt.short_dur(live)}", f"● 当前 {fmt.short_dur(live)}"),
+                  154, 16, small, t.accent, "right")
+        # 표: 오늘 · 7일 · 처음부터
+        cols = (KO_ZH(v.lang, "오늘", "今天"), KO_ZH(v.lang, "7일", "7天"), KO_ZH(v.lang, "전체", "全部"))
+        rows = ((KO_ZH(v.lang, "횟수", "次数"), (str(n1), str(n7), fmt.compact(x["sessions"]))),
+                (KO_ZH(v.lang, "평균", "平均"), (fmt.short_dur(s1 / n1) if n1 else "-",
+                                               fmt.short_dur(s7 / n7) if n7 else "-",
+                                               fmt.short_dur(x["sess_s"] / x["sessions"]) if x["sessions"] else "-")),
+                (KO_ZH(v.lang, "최장", "最长"), (fmt.short_dur(max(m1, live)) if (n1 or live) else "-",
+                                               fmt.short_dur(max(m7, live)) if (n7 or live) else "-",
+                                               fmt.short_dur(max(x["max_on_s"], live)) if (x["sessions"] or live)
+                                               else "-")))
+        for i, c in enumerate(cols):
+            _text(self.core, self.fonts, fb, c, 74 + i * 34, 30, small, t.dim, "center")
+        for r, (label, vals) in enumerate(rows):
+            y = 43 + r * 13
+            _text(self.core, self.fonts, fb, label, 6, y, small, t.dim)
+            for i, val in enumerate(vals):
+                _text(self.core, self.fonts, fb, val, 74 + i * 34, y, small, t.fg, "center")
+        # 오늘 켜짐 비율 막대
+        y = 85
+        _text(self.core, self.fonts, fb, KO_ZH(v.lang, "오늘 켜짐 비율", "今天开启比例"), 6, y, small, t.dim)
+        _text(self.core, self.fonts, fb, f"{duty:.1f}%", 154, y, small, t.accent, "right")
+        self.core.fill_rect(fb, 6, y + 13, 148, 4, t.dim)
+        w = int(round(148 * duty / 100.0))
+        if w:
+            self.core.fill_rect(fb, 6, y + 13, w, 4, t.accent)
+        if cur is None and x["last_off"]:
+            ago = fmt.short_dur(max(0.0, wall - x["last_off"]))
+            _text(self.core, self.fonts, fb, KO_ZH(v.lang, f"꺼진 지 {ago}", f"关闭 {ago} 前"), 154, 16, small, t.dim,
+                  "right")
+
+    def _events_page(self, fb, v):
+        """8쪽: 이 핀의 최근 사건 (시각 · 값 · 누가 · 그 전 상태가 얼마나 이어졌나)."""
+        t = v.theme
+        ui, small = _faces(v.lang)
+        evs = self._my_events()
+        _text(self.core, self.fonts, fb, KO_ZH(v.lang, f"최근 사건 {len(evs)}개", f"最近事件 {len(evs)} 条"), 6, 16,
+              small, t.fg)
+        if not evs:
+            _text(self.core, self.fonts, fb, KO_ZH(v.lang, "아직 없어요", "还没有"), W // 2, 56, ui, t.dim, "center")
+            return
+        self.ev_top = max(0, min(self.ev_top, max(0, len(evs) - 6)))
+        for i, e in enumerate(evs[self.ev_top:self.ev_top + 6]):
+            k = self.ev_top + i
+            y = 30 + i * 13
+            held = ""
+            if k + 1 < len(evs):
+                held = fmt.short_dur(e.mono - evs[k + 1].mono)
+            tm = datetime.fromtimestamp(e.wall).strftime("%H:%M:%S")
+            _text(self.core, self.fonts, fb, tm, 4, y, small, t.dim)
+            _text(self.core, self.fonts, fb, f"{e.old}→{e.new}", 52, y, small, t.accent if e.on_after else t.fg)
+            _text(self.core, self.fonts, fb, fmt.source_name(e.source, v.lang)[:4], 120, y, small, t.dim, "right")
+            if held:
+                _text(self.core, self.fonts, fb, held, 156, y, small, t.fg, "right")
 
     def _now(self, fb, v):
         t = v.theme
@@ -510,6 +597,16 @@ class PinMapApp(GpioScreen):
 
 # ── 핀 대시보드 (GPIO 0~27) ───────────────────────────────────────────
 
+def count_outside(hub) -> int:
+    """다른 프로그램이 바꾼 Pi 4 핀 사건 수 (최근 기록).
+
+    기록은 GPIO 서비스 스레드가 채우므로 한 번에 복사(list)한 뒤 센다: 세는 도중에 들어오면
+    deque가 "mutated during iteration"으로 멈춘다."""
+    if hub is None:
+        return 0
+    return sum(1 for e in list(hub.log.recent) if e.source == "external" and not is_zero(e.name))
+
+
 class DashboardApp(GpioScreen):
     app_id = "dashboard"
     uses = frozenset({"left", "right", "up", "down", "enter"})
@@ -552,7 +649,7 @@ class DashboardApp(GpioScreen):
         now = hub.clock() if hub else 0.0
         outs = sum(1 for n in names.values() if hub.gpio.spec(n).is_output and hub.gpio.is_on(n))
         ins = sum(1 for n in names.values() if not hub.gpio.spec(n).is_output)
-        ext = sum(1 for e in hub.log.recent if e.source == "external" and not is_zero(e.name)) if hub else 0
+        ext = count_outside(hub)
         _text(self.core, self.fonts, fb, KO_ZH(v.lang, f"켜짐 {outs} · 입력 {ins} · 잠김 {len(locked)} · 바깥 {ext}",
                                                f"开 {outs} · 输入 {ins} · 锁 {len(locked)} · 外部 {ext}"),
               W // 2, 15, small, t.dim, "center")

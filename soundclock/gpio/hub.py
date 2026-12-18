@@ -22,9 +22,9 @@ from .schedule import MinuteTicker, ScheduleItem, due, next_due
 from .stats import PinStats, default_stats_path
 from .userdefs import build_gpio
 
+log = logging.getLogger(__name__)
 TICK_S = 0.05
 SAVE_EVERY_S = 60.0
-log = logging.getLogger(__name__)
 
 
 class GpioHub:
@@ -45,7 +45,7 @@ class GpioHub:
         self.listeners: list[Callable] = []
         if backend is None:
             backend = FakeBackend(error="--no-gpio") if no_gpio else make_backend(gcfg.enabled)
-        self.zero = zero                          # zero.link.ZeroLink (없으면 None)
+        self.zero = zero                          # zero.fleet.ZeroFleet 또는 ZeroLink 하나 (없으면 None)
         if zero is not None:
             from ..zero.backend import RoutingBackend, ZeroBackend
             backend = RoutingBackend(backend, ZeroBackend(zero))
@@ -116,6 +116,14 @@ class GpioHub:
     def sequencing(self, pin: str) -> bool:
         return pin in self._seqs
 
+    def stop_sequence(self, pin: str, source: str = "lcd", now: float | None = None) -> bool:
+        """하던 켜고 끄기 줄을 멈추고 핀을 끈다. 하던 줄이 있었으면 True."""
+        with self._lock:
+            had = self._seqs.pop(pin, None) is not None
+        if had:
+            self.gpio.set(pin, "off", source, self.clock() if now is None else now)
+        return had
+
     def _tick_seqs(self, now: float) -> None:
         for pin, seq in list(self._seqs.items()):
             steps, i, nxt, source = seq
@@ -131,8 +139,13 @@ class GpioHub:
 
     def is_lcd_pin(self, name: str) -> bool:
         """LCD에서 만든 핀인지 (고칠 수 있는지). 제로 핀은 모두 LCD에서 만든다."""
-        if name.startswith("zero."):
-            return any(isinstance(d, dict) and d.get("name") == name[5:] for d in self.state.zero_pins)
+        from ..zero.backend import short_name, zero_slot
+        from .userdefs import pin_slot
+        slot = zero_slot(name)
+        if slot:
+            short = short_name(name)
+            return any(isinstance(d, dict) and d.get("name") == short and pin_slot(d) == slot
+                       for d in self.state.zero_pins)
         return any(isinstance(d, dict) and d.get("name") == name for d in self.state.gpio_pins) \
             and self.cfg.editable(f"pin:{name}")
 
@@ -186,14 +199,14 @@ class GpioHub:
         now = self.clock() if now is None else now
         wall = self.wall() if wall is None else wall
         with self._lock:
-            while self.triggers:
-                self.binds.fire(self.triggers.popleft(), now)
             while self.calls:
                 fn = self.calls.popleft()
                 try:
                     fn(now)
                 except Exception:                 # 넘겨받은 일 하나가 서비스를 멈추지 않게
                     log.exception("넘겨받은 일 오류")
+            while self.triggers:
+                self.binds.fire(self.triggers.popleft(), now)
             self.gpio.tick(now)
             self.scenes.tick(now)
             self.fan.tick(now)

@@ -385,6 +385,9 @@ def default_state_path() -> Path:
     return Path(base) / "soundclock" / "state.json"
 
 
+LOOK_VER = 2           # 상태 파일의 화면 모양 판: 2 = 아이콘 메뉴 (3.2)
+
+
 @dataclass
 class State:
     theme: int = 0
@@ -429,8 +432,15 @@ class State:
     # 제로·네트워크 (4단계)
     zero_on: bool = True                                 # 짝 맺은 제로에 붙기
     zero_off_mode: str = "keep"                          # 제로가 Pi 4와 끊기면: keep(그대로) · off(출력 끄기)
-    zero_pins: list = field(default_factory=list)       # 제로 핀 (gpio_pins와 같은 모양, 이름 앞 zero. 없이)
+    zero_pins: list = field(default_factory=list)       # 제로 핀 (gpio_pins와 같은 모양, 이름 앞 zero. 없이, slot=제로 칸)
+    zero_count: int = 1                                  # 제로 몇 대 (1~4, 3.3): 2대부터 제로 1·제로 2… 칸이 생긴다
     net_notify: bool = True                              # USB·랜선·Wi-Fi가 바뀌면 화면에 알리기
+    # 멀티툴 (6단계)
+    menu_style: str = "icons"                            # icons(아이콘 격자) · card(큰 카드) · list(목록)
+    status_bar: bool = True                              # 메뉴 아래 상태 줄 (시각·제로·온도·켜진 핀)
+    counter: int = 0                                     # 도구 → 카운터
+    smooth_motion: bool = True                           # 움직이는 동안 LCD를 60fps로 (C 코어일 때)
+    look_ver: int = LOOK_VER                             # 화면 모양 판 (예전 판이면 처음 한 번 아이콘 메뉴로)
 
     @classmethod
     def from_config(cls, cfg: Config) -> "State":
@@ -502,7 +512,13 @@ _STATE_CHECKS = {
     "zero_on": lambda v: isinstance(v, bool),
     "zero_off_mode": lambda v: v in ("keep", "off"),
     "zero_pins": lambda v: isinstance(v, list),
+    "zero_count": lambda v: _is_int(v) and 1 <= v <= 4,
     "net_notify": lambda v: isinstance(v, bool),
+    "menu_style": lambda v: v in ("icons", "card", "list"),
+    "smooth_motion": lambda v: isinstance(v, bool),
+    "look_ver": lambda v: _is_int(v) and 0 <= v <= 99,
+    "status_bar": lambda v: isinstance(v, bool),
+    "counter": lambda v: _is_int(v) and -99999 <= v <= 999999,
     "world": lambda v: isinstance(v, list) and 1 <= len(v) <= 5 and all(isinstance(x, str) and 0 < len(x) <= 40
                                                                        for x in v),
 }
@@ -519,6 +535,8 @@ def load_state(path: Path, cfg: Config) -> State:
     for f in fields(State):
         if f.name in data and _STATE_CHECKS[f.name](data[f.name]):
             setattr(state, f.name, data[f.name])
+    if "look_ver" not in data or not _STATE_CHECKS["look_ver"](data["look_ver"]):
+        state.look_ver = 0
     state.schedules = [d for d in state.schedules if valid_schedule(d)][:MAX_SCHEDULES]
     # 자세한 검사는 GPIO·연결을 만들 때(경고와 함께) 한다. 여기서는 모양만 본다.
     state.gpio_pins = [d for d in state.gpio_pins if isinstance(d, dict)]
@@ -528,6 +546,8 @@ def load_state(path: Path, cfg: Config) -> State:
     state.alarms = [dict(d, sunrise=bool(d.get("sunrise", False))) for d in state.alarms
                     if valid_alarm(d)][:MAX_ALARMS]
     state.favorites = clean_favorites(state.favorites)
+    if state.look_ver < LOOK_VER:              # 아이콘 메뉴가 생기기 전 상태: 처음 한 번은 아이콘으로 보여 준다
+        state.menu_style, state.look_ver = "icons", LOOK_VER
     state.knocks = [k if (isinstance(k, dict) and _is_int(k.get("n")) and isinstance(k.get("ratios"), list)
                           and all(_is_num(r) for r in k["ratios"])) else None for k in state.knocks]
     return state

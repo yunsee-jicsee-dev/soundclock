@@ -646,6 +646,7 @@ class CalendarApp(ClockScreen):
 class ClockSettings(FormScreen):
     """설정 → 시계 설정: 정각 알림, 알람 소리, 울릴 때 깜빡일 핀, 다시 울림, 해 뜨기 핀·시간, 뽀모도로 시간."""
     app_id = "clockset"
+    METERS = ("snooze_min", "sunrise_min", "pomo0", "pomo1", "pomo2", "pomo3")
     KEYS = ("chime", "alarm_sound", "alarm_pin", "snooze_min", "sunrise_pin", "sunrise_min", "pomo0", "pomo1",
             "pomo2", "pomo3")
 

@@ -21,7 +21,7 @@ REPEAT_EVERY_S = 0.15
 BUTTON_CMDS = {"up": "up", "down": "down", "left": "left", "right": "right", "ok": "enter", "back": "back"}
 
 SOURCES = ("lcd", "note", "melody", "clap", "knock", "morse", "button", "schedule", "scene",
-           "terminal", "follow", "fan", "blink", "alarm", "auto_off", "zero", "external", "net",
+           "terminal", "follow", "fan", "blink", "play", "alarm", "auto_off", "zero", "external", "net",
            "start", "end", "mqtt")
 
 

@@ -1,22 +1,45 @@
-"""제로 핀 백엔드: 이름이 "zero."로 시작하는 핀은 제로 에이전트로 보낸다.
+"""제로 핀 백엔드: 이름이 "zero."(제로 1)·"zero2."(제로 2)…로 시작하는 핀은 그 제로의 에이전트로 보낸다.
 
 GpioManager는 제로 핀도 Pi 4 핀처럼 다룬다 (통계·기록·장면·예약·연결이 그대로 된다).
 - 바꾸기: 붙어 있으면 바로 보내고, 끊겨 있으면 원하는 값으로 기억했다가 다시 붙을 때 맞춘다.
 - 입력: 제로가 보낸 변화(pin)·1초 펄스 수(pulse)가 on_edge로 들어간다.
+- 제로 1은 예전 이름(zero.fan) 그대로라서 3.2까지 만든 핀·장면·연결·HA가 바뀌지 않는다.
 """
 from __future__ import annotations
 
-ZERO_PREFIX = "zero."
+import re
+
+MAX_ZEROS = 4
+ZERO_PREFIX = "zero."                      # 제로 1
 ZERO_LOCKED = {0: "ID EEPROM", 1: "ID EEPROM"}
 MAX_PULSES = 5000
+_PREFIX_RE = re.compile(r"^zero([2-4])?\.")
+
+
+def zero_prefix(slot: int) -> str:
+    """제로 칸 번호 → 핀 이름 앞 (1 → "zero.", 2 → "zero2.")."""
+    return ZERO_PREFIX if slot <= 1 else f"zero{int(slot)}."
+
+
+def zero_slot(name: str) -> int:
+    """핀 이름 → 제로 칸 번호 (Pi 4 핀은 0)."""
+    m = _PREFIX_RE.match(name)
+    return 0 if m is None else int(m.group(1) or 1)
 
 
 def is_zero(name: str) -> bool:
-    return name.startswith(ZERO_PREFIX)
+    return zero_slot(name) > 0
+
+
+def zero_tag(name: str) -> str:
+    """목록에서 제로 핀 앞에 붙이는 짧은 표시: 제로 1 "Z", 제로 2 "Z2", Pi 4 핀은 ""."""
+    n = zero_slot(name)
+    return "" if n == 0 else ("Z" if n == 1 else f"Z{n}")
 
 
 def short_name(name: str) -> str:
-    return name[len(ZERO_PREFIX):] if is_zero(name) else name
+    m = _PREFIX_RE.match(name)
+    return name[m.end():] if m is not None else name
 
 
 class ZeroDevice:
@@ -91,15 +114,26 @@ class ZeroDevice:
 
 
 class ZeroBackend:
+    """제로 핀을 그 제로의 연결로. zeros는 ZeroFleet(여러 대) 또는 ZeroLink 하나(제로 1)."""
     name = "zero"
 
-    def __init__(self, link):
-        self.link = link
+    def __init__(self, zeros):
+        self.zeros = zeros
         self.error = ""
 
+    def link_for(self, slot: int):
+        z = self.zeros
+        if hasattr(z, "link") and callable(z.link):
+            return z.link(slot)
+        return z if slot == 1 else None
+
     def open(self, spec, on_edge=None) -> ZeroDevice:
-        dev = ZeroDevice(self.link, spec, on_edge)
-        self.link.attach(dev)
+        slot = zero_slot(spec.name) or 1
+        link = self.link_for(slot)
+        if link is None:
+            raise OSError(f"제로 {slot}이(가) 없어요")
+        dev = ZeroDevice(link, spec, on_edge)
+        link.attach(dev)
         return dev
 
     def open_button(self, pin, pull, on_edge):
@@ -107,7 +141,7 @@ class ZeroBackend:
 
 
 class RoutingBackend:
-    """Pi 4 핀은 local로, zero.* 핀은 제로로."""
+    """Pi 4 핀은 local로, zero.*·zero2.* 핀은 그 제로로."""
 
     def __init__(self, local, zero: ZeroBackend):
         self.local = local

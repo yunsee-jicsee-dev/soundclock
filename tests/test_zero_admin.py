@@ -36,7 +36,7 @@ def admin_sock(box, tok=TOKEN):
     box.store.pair(tok, "pi4")
     s, r = raw(box)
     hello = recv(s, r)
-    assert "jobs" in hello["caps"] and hello["ver"] == "2.0"
+    assert "jobs" in hello["caps"] and "perf" in hello["caps"] and hello["ver"] == A.VERSION
     pn = proto.new_nonce()
     s.sendall(proto.encode({"op": "auth", "nonce": pn, "mac": proto.auth_mac(tok, hello["nonce"], pn)}))
     assert recv(s, r)["op"] == "welcome"
@@ -163,7 +163,7 @@ def test_signature_matches_on_both_sides():
 
 def test_link_signs_by_itself_and_knows_caps(online):
     link, box = online
-    assert link.has("jobs") and link.has("update") and link.agent_ver == "2.0" and link.admin
+    assert link.has("jobs") and link.has("update") and link.agent_ver == A.VERSION and link.admin
     ok, data = link.request("job_list")
     assert ok and data == {"jobs": []}
     ok, data = link.request("speed", down=100)
@@ -541,11 +541,11 @@ def updatable(tmp_path):
 
 def test_self_update_tests_then_swaps_and_restarts(updatable):
     link, b, me, src = updatable
-    new = src.replace('VERSION = "2.0"', 'VERSION = "2.9"', 1)
+    new = src.replace(f'VERSION = "{A.VERSION}"', 'VERSION = "2.9"', 1)
     seen = []
     ok, d = link.update_agent(new.encode(), progress=lambda a, n: seen.append(a))
     assert ok, d
-    assert d == {"from": "2.0", "to": "2.9"} and seen[-1] == len(new.encode())
+    assert d == {"from": A.VERSION, "to": "2.9"} and seen[-1] == len(new.encode())
     assert me.read_text(encoding="utf-8") == new
     assert me.with_name(me.name + ".bak").read_text(encoding="utf-8") == src
     assert not me.with_name(me.name + ".new").exists()
@@ -644,7 +644,7 @@ def test_boot_file_is_never_seen_half_written(tmp_path):
 
 def test_self_test_flag():
     code, out, err = A.run_cmd([sys.executable, A.__file__, "--self-test"], 30.0)
-    assert code == 0 and out.strip() == "ok 2.0", err
+    assert code == 0 and out.strip() == f"ok {A.VERSION}", err
 
 
 # ── 카메라·정보 ─────────────────────────────────────────────────
@@ -669,5 +669,5 @@ def test_camera_shot_inline_or_missing(tmp_path):
 def test_about_and_status_show_jobs_and_reboot_flag(online):
     link, box = online
     ok, d = link.request("about")
-    assert ok and d["ver"] == "2.0" and d["admin"] and "jobs" in d["caps"] and d["jobs"] == 0
+    assert ok and d["ver"] == A.VERSION and d["admin"] and "jobs" in d["caps"] and d["jobs"] == 0
     assert wait_for(lambda: "jobs" in link.status and "rr" in link.status)

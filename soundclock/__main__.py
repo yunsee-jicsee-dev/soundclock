@@ -132,10 +132,10 @@ def _open_keyboard(cfg, vk, on_command):
 
 
 def _open_zero(state):
-    """짝 맺은 제로와의 연결 (짝이 없으면 아무것도 안 하고 기다린다)."""
+    """짝 맺은 제로들과의 연결 (제로 개수만큼, 짝이 없으면 아무것도 안 하고 기다린다)."""
     try:
-        from .zero import PairStore, ZeroLink
-        return ZeroLink(PairStore(), enabled=state.zero_on, off_mode=state.zero_off_mode)
+        from .zero import ZeroFleet
+        return ZeroFleet.open(count=state.zero_count, enabled=state.zero_on, off_mode=state.zero_off_mode)
     except Exception as e:
         log.warning("제로 연결을 준비하지 못했어요: %s", e)
         return None

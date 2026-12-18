@@ -47,7 +47,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-VERSION = "2.0"
+VERSION = "2.1"
 PORT = 47811
 DISCO_PORT = 47812
 MCAST6 = "ff02::114"              # IANA "실험용" 링크 로컬 그룹
@@ -638,6 +638,9 @@ class SysInfo:
         self._cpu_prev = None
         self.throttled = None
         self._thr_at = 0.0
+        self._core_prev: dict = {}
+        self._disk_prev = None          # (시각, 읽은 섹터, 쓴 섹터, 바쁜 ms)
+        self._net_prev = None           # (시각, {이름: (받은, 보낸)})
 
     def p(self, path: str) -> str:
         return self.root + path
@@ -703,6 +706,131 @@ class SysInfo:
         except ValueError:
             self.throttled = None
         return self.throttled
+
+    # ── 성능 창 (2.1): 코어별 CPU·클럭·메모리·디스크·네트워크·프로세스 ──
+    def perf(self, now: float) -> dict:
+        out: dict = {}
+        cores = self.cores()
+        if cores:
+            out["cores"] = cores
+        cur = _read(self.p("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")).strip()
+        top = _read(self.p("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")).strip()
+        if cur.isdigit():
+            out["mhz"] = int(cur) // 1000
+            if top.isdigit():
+                out["max_mhz"] = int(top) // 1000
+        mem = self.mem_detail()
+        if mem:
+            out["mem"] = mem
+        disk = self.disk(now)
+        if disk:
+            out["disk"] = disk
+        net = self.net_rates(now)
+        if net is not None:
+            out["net"] = net
+        la = _read(self.p("/proc/loadavg")).split()
+        if len(la) >= 4 and "/" in la[3]:
+            try:
+                out["threads"] = int(la[3].split("/")[1])
+            except ValueError:
+                pass
+        try:
+            out["procs"] = sum(1 for n in os.listdir(self.p("/proc")) if n.isdigit())
+        except OSError:
+            pass
+        return out
+
+    def cores(self):
+        """코어마다 CPU % (지난번 읽은 뒤로). 처음 한 번은 None."""
+        cur = {}
+        for line in _read(self.p("/proc/stat")).splitlines():
+            if line.startswith("cpu") and line[3:4].isdigit():
+                name, *vals = line.split()
+                try:
+                    v = [int(x) for x in vals]
+                except ValueError:
+                    continue
+                if len(v) >= 4:
+                    cur[name] = (v[3] + (v[4] if len(v) > 4 else 0), sum(v))
+        prev, self._core_prev = self._core_prev, cur
+        if not prev or not cur:
+            return None
+        out = []
+        for name in sorted(cur, key=lambda n: int(n[3:]))[:16]:
+            a, b = prev.get(name), cur[name]
+            if a is None or b[1] <= a[1]:
+                out.append(0.0)
+            else:
+                out.append(round(max(0.0, min(100.0, 100.0 * (1.0 - (b[0] - a[0]) / (b[1] - a[1])))), 1))
+        return out
+
+    def mem_detail(self):
+        info = {}
+        for line in _read(self.p("/proc/meminfo")).splitlines():
+            k, _, v = line.partition(":")
+            if v.strip():
+                try:
+                    info[k] = int(v.split()[0])
+                except ValueError:
+                    pass
+        if not info.get("MemTotal") or "MemAvailable" not in info:
+            return None
+        mb = lambda k: round(info.get(k, 0) / 1024)          # noqa: E731
+        return {"total": mb("MemTotal"), "avail": mb("MemAvailable"),
+                "cached": mb("Cached") + mb("Buffers"), "swap": [mb("SwapTotal") - mb("SwapFree"), mb("SwapTotal")]}
+
+    def disk(self, now: float):
+        """/ 의 크기(GB)와 SD 카드 읽기·쓰기 속도(바이트/초)·바쁜 시간(%)."""
+        out = {}
+        try:
+            st = os.statvfs(self.p("/") if self.root else "/")
+            total = st.f_blocks * st.f_frsize
+            out["total"] = round(total / 1e9, 1)
+            out["used"] = round((total - st.f_bfree * st.f_frsize) / 1e9, 1)
+        except OSError:
+            pass
+        rows = {}
+        for line in _read(self.p("/proc/diskstats")).splitlines():
+            f = line.split()
+            if len(f) >= 13:
+                rows[f[2]] = f
+        name = next((n for n in ("mmcblk0", "sda", "nvme0n1") if n in rows), "")
+        if name:
+            f = rows[name]
+            try:
+                cur = (now, int(f[5]), int(f[9]), int(f[12]))
+            except ValueError:
+                cur = None
+            prev, self._disk_prev = self._disk_prev, cur
+            if cur is not None and prev is not None and cur[0] > prev[0]:
+                dt = cur[0] - prev[0]
+                out["r"] = max(0, int((cur[1] - prev[1]) * 512 / dt))
+                out["w"] = max(0, int((cur[2] - prev[2]) * 512 / dt))
+                out["busy"] = round(max(0.0, min(100.0, (cur[3] - prev[3]) / (dt * 10.0))), 1)
+            out["dev"] = name
+        return out or None
+
+    def net_rates(self, now: float):
+        """인터페이스마다 [받기, 보내기] 바이트/초 (lo 빼고)."""
+        cur = {}
+        for line in _read(self.p("/proc/net/dev")).splitlines()[2:]:
+            name, _, rest = line.partition(":")
+            name, f = name.strip(), rest.split()
+            if name and name != "lo" and len(f) >= 9:
+                try:
+                    cur[name] = (int(f[0]), int(f[8]))
+                except ValueError:
+                    continue
+        prev, self._net_prev = self._net_prev, (now, cur)
+        if prev is None or now <= prev[0]:
+            return None
+        dt = now - prev[0]
+        out = {}
+        for name in sorted(cur)[:6]:
+            a = prev[1].get(name)
+            if a is not None:
+                out[name] = [max(0, int((cur[name][0] - a[0]) / dt)), max(0, int((cur[name][1] - a[1]) / dt))]
+        return out
 
     def wifi(self):
         """/proc/net/wireless: (인터페이스, 품질 0~70, dBm)."""
@@ -866,7 +994,7 @@ def onewire(root: str = "/sys/bus/w1/devices") -> tuple:
 # nonce 둘). 요청 번호(id)는 한 연결 안에서 늘 커져야 해서, 엿들은 요청을 다시 보내도 안 된다.
 # 제로에서 --admin off로 끄면 읽기(목록·상태·로그)만 되고, 바꾸는 일(설치·명령·서비스·SSH·파일·업데이트)은 막힌다.
 
-CAPS = ("sign", "jobs", "pkg", "svc", "logs", "ssh", "files", "update", "camera", "speed", "about")
+CAPS = ("sign", "jobs", "pkg", "svc", "logs", "ssh", "files", "update", "camera", "speed", "about", "perf")
 SIGNED_OPS = ("job_start", "job_poll", "job_cancel", "job_list", "apt_search", "apt_upgradable", "pip_list",
               "svc_list", "svc_info", "svc_do", "logs", "ssh_info", "ssh_set", "ssh_key_add", "ssh_key_del", "ls",
               "file_get", "file_put", "update_begin", "update_chunk", "update_commit", "camera", "speed", "about")
@@ -2409,7 +2537,7 @@ class Agent:
                         "up": self.sys.uptime(), "load": self.sys.load(), "throttled": self.sys.get_throttled(now),
                         "wifi": wifi, "ips": ips, "gpio": bool(self.gpio.ok),
                         "wifi_switch": self._switch_public(), "jobs": self._running(),
-                        "rr": os.path.exists(self.sys.p("/run/reboot-required"))})
+                        "rr": os.path.exists(self.sys.p("/run/reboot-required")), "perf": self.sys.perf(now)})
 
     def _refresh_net(self) -> None:
         def job():

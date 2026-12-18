@@ -57,7 +57,7 @@ def test_enter_opens_menu_and_categories_and_back_returns(tmp_path):
     e = Env(tmp_path)
     e.cmd("enter")
     assert e.s.top_id == "menu" and isinstance(e.s.registry.get("menu"), MenuScreen)
-    e.cmd("down", "down", "down", "enter")                      # 4번째 = GPIO
+    e.cmd("right", "right", "right", "enter")                   # 아이콘 격자 첫 줄 4번째 = GPIO
     assert e.s.top_id == "cat:gpio"
     e.cmd("enter")                                              # 핀 목록
     assert e.s.top_id == "pins"
@@ -70,9 +70,9 @@ def test_later_stage_app_opens_coming_soon_and_renders(tmp_path):
     e.cmd("enter", "enter")                                     # 시계 묶음
     e.cmd("enter")                                              # 시계 모양 (2단계에서 생김)
     assert e.s.top_id == "faces" and not isinstance(e.s.navigator.top, ComingSoon)
-    e.cmd("back", "back", "down", "enter", "down", "enter")     # 소리 → 튜너 (3단계)
-    top = e.s.navigator.top
-    assert isinstance(top, ComingSoon) and top.app_id == "tuner"
+    e.cmd("back", "back", "right", "enter", "right", "enter")   # 소리 → 튜너 (멀티툴에서 만듦)
+    assert e.s.top_id == "tuner" and not isinstance(e.s.registry.get(e.s.navigator.top), ComingSoon)
+    e.s.navigator.push(ComingSoon(e.s.core, FONTS, e.s.svc, "nothing"))
     fb = e.frame()
     assert fb.shape == (128, 160) and len(np.unique(fb)) > 2
 
@@ -274,5 +274,7 @@ def test_gallery_renders_all_screens(tmp_path, caplog, lang):
     assert {"app_zconnect.png", "zpair_code.png", "app_wifi.png", "usbdev_storage.png"} <= names
     assert {"app_zpkg.png", "zjob_apt.png", "app_sysupdate.png", "bindedit_revert.png", "app_mqtt.png",
             "mqtt_state.png", "mqtt_help.png", "mqtt_find.png", "mqtt_zero_job.png"} <= names
+    assert {"cat_zero_fleet.png", "zcount.png", "zdev_2.png", "zstatus_2.png", "zperf_cpu.png", "zperf_cores.png",
+            "zperf_mem.png", "zperf_net.png", "zperf_zero2.png", "zpick_send.png"} <= names      # 제로 두 대 (3.3)
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert not errors, errors

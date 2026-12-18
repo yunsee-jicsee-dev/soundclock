@@ -17,6 +17,7 @@ from ..analysis import AnalysisFrame
 from ..config import State, UiConfig
 from ..i18n import next_lang, strings
 from ..ui.base import Outcome, draw_error, draw_hints, draw_title
+from ..ui.motion import QUICK, SNAPPY, Spring
 from ..ui.nav import Move, Nav, entry_id
 from ..ui.registry import CLASSIC, Registry, Services
 from .pages import (H, SETTINGS_ITEMS, W, View, clock_text, draw_dots, draw_mic, render_badge, render_classic,
@@ -34,7 +35,8 @@ AUTO_ON_S = 1.0
 AUTO_OFF_S = 10.0
 MANUAL_HOLD_S = 30.0
 PEAK_FALL = 0.5
-SEL_S = 0.18            # 설정 선택 막대가 미끄러지는 시간
+SEL_S = 0.18            # (예전) 설정 선택 막대 시간 — 지금은 스프링 QUICK (약 0.2초)
+SWITCH_KEYS = ("notes_enabled", "auto_page", "backlight")      # 설정 화면에서 스위치로 그리는 줄
 ROLL_S = 0.24           # 값이 굴러 바뀌는 시간
 FLASH_S = 0.35          # Enter 번쩍임
 DIGIT_FADE_S = 0.4      # 닉시 숫자 크로스페이드
@@ -103,13 +105,16 @@ class ScreenController:
         self._ctx: View | None = None
         self._slide_started = -math.inf      # nav를 막을지 판단하는 데만 쓰는 monotonic 시각
         self.toasts: list[Toast] = []
+        from collections import deque as _deque
+        self.activity = _deque(maxlen=100)      # 최근 알림 (wall, 제목, 본문): "최근 일" 앱
+        self.svc.activity = self.activity
         self.tick_results: list = []          # tick에서 생긴 설정·화면 명령 (App이 가져가 적용한다)
         self.ring = None                       # clocks.Ring: 알람·타이머가 울리는 중이면 화면을 덮는다
         self._toast_elapsed = 0.0
         self.toast_y = TOAST_HIDDEN
         self.settings_sel = 0
-        self._sel_from = self._sel_to = 0.0
-        self._sel_elapsed = SEL_S
+        self._sel = Spring(0.0, QUICK)                 # 설정 선택 막대 (줄, 스프링)
+        self._knobs = {k: Spring(1.0 if getattr(state, k) else 0.0, SNAPPY, 0.72) for k in SWITCH_KEYS}
         self.rolls: dict[str, list] = {}     # key → [예전 글자, 지난 시간]
         self._last_values: dict[str, str] = {}
         self._flash_elapsed = FLASH_S
@@ -138,8 +143,26 @@ class ScreenController:
     # ── 읽기용 ────────────────────────────────────────────────────────
     @property
     def sel_pos(self) -> float:
-        p = _ease_out(self._sel_elapsed / SEL_S)
-        return self._sel_to if p >= 1 else self._sel_from + (self._sel_to - self._sel_from) * p
+        return self._sel.value
+
+    @property
+    def animating(self) -> bool:
+        """지금 무언가 움직이는 중인지 (부드러운 움직임이 켜져 있으면 이때만 LCD를 60fps로)."""
+        if self.sliding or self._fade_from is not None or self.rolls:
+            return True
+        if self.toasts and not (TOAST_IN_S <= self._toast_elapsed < TOAST_IN_S + TOAST_HOLD_S):
+            return True
+        if (self._intro_elapsed < INTRO_S or self._badge_elapsed < BADGE_S or self._mode_flash_elapsed < MODE_FLASH_S
+                or self._flash_elapsed < FLASH_S):
+            return True
+        if self._digit_prev is not None and self._digit_elapsed < DIGIT_FADE_S:
+            return True
+        if not self._sel.settled or not all(k.settled for k in self._knobs.values()):
+            return True
+        if self.registry.is_classic(self.navigator.top):
+            return False
+        scr = self.registry.get(self.navigator.top)
+        return bool(getattr(scr, "moving", False))
 
     @property
     def flash(self) -> float:
@@ -294,10 +317,8 @@ class ScreenController:
     def _settings_key(self, base: str, now: float) -> SettingsChange | None:
         if base in ("up", "down"):
             delta = -1 if base == "up" else 1
-            self._sel_from = self.sel_pos
             self.settings_sel = (self.settings_sel + delta) % len(SETTINGS_ITEMS)
-            self._sel_to = float(self.settings_sel)
-            self._sel_elapsed = 0.0
+            self._sel.set(self.settings_sel)          # 지금 위치·속도에서 이어서 (빨리 눌러도 매끄럽게)
             return None
         if base == "enter":
             self._flash_elapsed = 0.0
@@ -310,6 +331,8 @@ class ScreenController:
         return None
 
     def toast(self, title: str, body: str, now: float) -> None:
+        import time as _time
+        self.activity.append((_time.time(), str(title), str(body)))
         self.toasts.append(Toast(title, body))
         if len(self.toasts) > MAX_TOASTS:
             del self.toasts[0]               # 가장 오래된 것(지금 보이는 것)을 버리고 다음 것을 처음부터
@@ -416,7 +439,12 @@ class ScreenController:
             if self._fade_elapsed >= FADE_S:
                 self._fade_from = None
 
-        self._sel_elapsed += dt
+        if self._sel.target != self.settings_sel:            # 밖에서 고른 줄을 바꿨어도 따라간다
+            self._sel.set(self.settings_sel)
+        self._sel.step(dt)
+        for k, sp in self._knobs.items():
+            sp.set(1.0 if getattr(self.state, k) else 0.0)
+            sp.step(dt)
         self._flash_elapsed += dt
         self._badge_elapsed += dt
         self._mode_flash_elapsed += dt
@@ -487,7 +515,7 @@ class ScreenController:
         return View(wall=wall, frame=analysis, bars=self.bars_level, peaks=self.peaks, eye=float(self._eye[0]),
                     hold_progress=hold_progress, lcd_mode=self.lcd_mode, mic_missing=mic_missing,
                     clock_24h=self.ui.clock_24h, theme=theme, state=self.state, settings_sel=self.settings_sel,
-                    lang=lang, sel_y=self.sel_pos,
+                    lang=lang, sel_y=self.sel_pos, knobs={k: sp.value for k, sp in self._knobs.items()},
                     rolls={k: (old, e / ROLL_S) for k, (old, e) in self.rolls.items()},
                     flash=self.flash, clock_prev=self._digit_prev if fading else None,
                     clock_fade=_ease_out(self._digit_elapsed / DIGIT_FADE_S) if fading else 1.0,
@@ -539,6 +567,8 @@ class ScreenController:
             log.exception("화면 %s 그리기 오류", scr.app_id)
             self.core.fill(dst, view.theme.bg)
             draw_error(self.core, self.fonts, dst, view)
+        if getattr(scr, "fullscreen", False):
+            return
         self.core.fill_rect(dst, 0, 0, W, 14, view.theme.bg)
         draw_title(self.core, self.fonts, dst, scr.title(lang), scr.corner(view), view)
         draw_mic(self.core, self.fonts, dst, view)

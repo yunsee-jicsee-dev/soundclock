@@ -39,8 +39,9 @@ def open_app(r, app_id: str):
 
 def test_zero_menu_lists_admin_apps_and_all_render(tmp_path):
     zero = [a.app_id for a in APPS if a.category == "zero"]
-    assert zero == ["zconnect", "zstatus", "zpins", "zpinmap", "zsensors", "znet", "zpkg", "zshell", "zjobs",
-                    "zsvc", "zlogs", "zssh", "zfiles", "zcam", "zupdate", "zpower"]
+    assert zero == ["zcount", "zconnect", "zstatus", "zpins", "zpinmap", "zsensors", "znet", "zpkg", "zshell",
+                    "zjobs", "zsvc", "zlogs", "zssh", "zfiles", "zcam", "zupdate", "zpower", "ztools", "zspeed",
+                    "zbackup", "zperf"]                  # 3.3: 맨 앞 제로 개수, 맨 끝 성능 창
     assert "sysupdate" in [a.app_id for a in APPS if a.category == "system"]
     for lang in ("ko", "zh"):
         r = ZRig(tmp_path / lang)
@@ -462,10 +463,11 @@ def test_update_agent_over_the_link(tmp_path):
     open_app(r, "zupdate")
     ver = sshinstall.bundled_version()
     rows = dict(r.screen().items(r.app.screen._ctx_view(r.t)))
-    if ver == "2.0":
-        assert rows["agent"].right == "2.0 최신"
+    cur = r.zero.agent_ver
+    if ver == cur:
+        assert rows["agent"].right == f"{cur} 최신"
     else:
-        assert rows["agent"].right == "2.0 → " + ver
+        assert rows["agent"].right == f"{cur} → " + ver
     assert rows["sys"].right == "12" and rows["reboot"].right == "!"
     r.go_row("agent")
     r.press("enter")

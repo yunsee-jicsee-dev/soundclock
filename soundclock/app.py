@@ -32,12 +32,15 @@ from .ui.registry import Services
 log = logging.getLogger(__name__)
 
 ANALYSIS_WAIT_S = 0.03
+SMOOTH_FPS = 60          # 부드러운 움직임: 움직이는 동안 LCD 프레임 수
 SETTING_KEYS = ("theme", "source", "notes_enabled", "auto_page", "backlight", "language",
                 "fan_mode", "pinlog_on", "schedules", "gpio_pins", "gpio_scenes", "gpio_buttons", "gpio_fan",
                 "binds", "volume", "clap_on", "clap_db", "knock_db", "knocks", "morse_out", "morse_wpm",
                 "morse_type", "alarms", "home_face", "chime", "alarm_sound", "alarm_pin", "snooze_min",
                 "sunrise_pin", "sunrise_min", "timer_s", "pomo", "world", "favorites",
-                "zero_on", "zero_off_mode", "zero_pins", "net_notify")
+                "zero_on", "zero_off_mode", "zero_pins", "zero_count", "net_notify", "menu_style", "status_bar",
+                "counter",
+                "smooth_motion")
 GPIO_DEF_KEYS = ("gpio_pins", "gpio_scenes", "gpio_buttons", "gpio_fan", "zero_pins")
 LCD_ACTIONS = {"home": "home", "menu": "menu", "back": "back", "next": "right", "prev": "left"}
 
@@ -49,7 +52,9 @@ class App:
         self.display, self.audio, self.keyboard, self.vk, self.notifier = display, audio, keyboard, vk, notifier
         self.core, self.fonts, self.clock, self.wall = core, fonts, clock, wall
         self.hub = hub
-        self.zero = zero                     # zero.link.ZeroLink (없으면 None)
+        from .zero.fleet import ZeroFleet
+        self.zeros = ZeroFleet.of(zero)      # 제로 여러 대 (ZeroFleet, 없으면 None)
+        self.zero = self.zeros.link(1) if self.zeros is not None else None     # 제로 1 (예전 이름)
         self.net = net                       # net.monitor.NetMonitor (없으면 None)
         self.mqtt = mqtt                     # iot.hass.HassBridge (없으면 None)
         self.speaker = speaker if speaker is not None else SoundOut(volume=state.volume, clock=clock)
@@ -62,8 +67,11 @@ class App:
                                   fire=(hub.binds.fire if hub is not None else None),
                                   set_pin=self._clock_pin, pin_value=self._clock_pin_value,
                                   on_ring=self._on_ring)
+        from .sound.rewind import Rewind
+        self.rewind = Rewind()
         self.svc = Services(hub=hub, speaker=self.speaker, listen=self.listen, cfg=cfg, clocks=self.clocks,
-                            zero=zero, net=net, mqtt=mqtt)
+                            zero=self.zero, zeros=self.zeros, net=net, mqtt=mqtt, audio=audio, rewind=self.rewind,
+                            app=self)
         self.screen = ScreenController(core, fonts, state, cfg.ui, intro=True, svc=self.svc)
         self.analyzer = Analyzer(cfg.audio)
         self.tracker = NoteCommandTracker(cfg.notes)
@@ -75,6 +83,7 @@ class App:
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._started = False
         self._stop_evt = threading.Event()
+        self._wake = threading.Event()             # 화면 일이 들어오면 LCD 루프를 바로 깨운다 (키 반응 빠르게)
         self._threads: list[threading.Thread] = []
         self._show_error_logged = False
         if hub is not None:
@@ -82,31 +91,39 @@ class App:
                                         timer=self._act_clock("timer"), stopwatch=self._act_clock("stopwatch"),
                                         alarm=self._act_clock("alarm"))
             hub.binds.sound_blocked = self.sound_blocked
-        if zero is not None:
-            zero.on_state = self._on_zero_state
-            zero.on_toast = self._on_zero_toast
+        if self.zeros is not None:
+            self.zeros.on_state = self._on_zero_state
+            self.zeros.on_toast = self._on_zero_toast
         if net is not None:
             net.on_event = self._on_net_event
-            if zero is not None:
-                net.on_ifaces = zero.iface_changed
+            if self.zeros is not None:
+                net.on_ifaces = self.zeros.iface_changed
         if mqtt is not None:
             mqtt.notify = self.on_gpio_notice           # HA → 알림 (서비스 스레드에서)
             mqtt.lang = lambda: self.state.language
 
     # ── 제로·네트워크 (연결 스레드·감시 스레드에서) ──
-    def _on_zero_state(self, online: bool, path: str) -> None:
+    def _on_zero_state(self, slot: int, online: bool, path: str) -> None:
         from .net.text import zero_toast
+        from .zero.fleet import event_name
+        from .zero.names import slotify
         if self.hub is not None:
-            self.hub.trigger("zero:online" if online else "zero:offline")
-        title, body = zero_toast(online, path, self.state.language)
+            self.hub.trigger(f"{event_name(slot)}:{'online' if online else 'offline'}")
+        lang = self.state.language
+        title, body = zero_toast(online, path, lang)
+        if self.zeros is not None and self.zeros.multi:
+            title = slotify(title, slot, lang)
         self._on_screen(lambda t: self.screen.toast(title, body, t))
         if not online:
             self.notifier.show(title, body)
 
-    def _on_zero_toast(self, title: str, body: str) -> None:
+    def _on_zero_toast(self, slot: int, title: str, body: str) -> None:
         from .net.text import msg
+        from .zero.names import slotify
         lang = self.state.language
         t, b = msg(title, lang), msg(body, lang)
+        if self.zeros is not None and self.zeros.multi:
+            t = slotify(t, slot, lang)
         self._on_screen(lambda now: self.screen.toast(t, b, now))
 
     def _on_net_event(self, ev) -> None:
@@ -232,6 +249,7 @@ class App:
         """화면 작업: start() 뒤에는 LCD 스레드 대기열로, 그 전(테스트·시뮬레이션)에는 바로."""
         if self._started:
             self._queue.put(fn)
+            self._wake.set()
         else:
             fn(self.clock())
 
@@ -370,10 +388,14 @@ class App:
         elif ch.key == "binds" and self.hub is not None:
             for w in self.hub.reload_binds():
                 log.warning("%s", w)
-        elif ch.key == "zero_on" and self.zero is not None:
-            self.zero.set_enabled(bool(ch.value))
-        elif ch.key == "zero_off_mode" and self.zero is not None:
-            self.zero.set_off_mode(str(ch.value))
+        elif ch.key == "zero_on" and self.zeros is not None:
+            self.zeros.set_enabled(bool(ch.value))
+        elif ch.key == "zero_off_mode" and self.zeros is not None:
+            self.zeros.set_off_mode(str(ch.value))
+        elif ch.key == "zero_count" and self.zeros is not None:
+            self.zeros.set_count(int(ch.value))
+            if self.mqtt is not None:
+                self.mqtt.zeros_changed()
         elif ch.key == "volume":
             self.speaker.volume = float(ch.value)
         elif ch.key in ("clap_db", "knock_db"):
@@ -392,10 +414,15 @@ class App:
         total = buf.total_written
         fresh = min(total - self._buf_seen, 8192)
         self._buf_seen = total
+        chunk = buf.latest(fresh) if fresh > 0 else None
         try:
-            self.listen.step(frame, buf.latest(fresh) if fresh > 0 else None, now, blocked)
+            self.listen.step(frame, chunk, now, blocked)
         except Exception:
             log.exception("소리 명령 오류")
+        try:
+            self.rewind.feed(chunk)
+        except Exception:
+            log.exception("되감기 녹음 오류")
         notes_on = self.notes_enabled and not blocked and not self.listen.focused("morse", now)
         trig = self.tracker.update(frame, now, notes_on)
         self.hold_progress = self.tracker.hold_progress
@@ -466,8 +493,8 @@ class App:
             self.hub.binds.fire("start")
         if self.net is not None:
             self.net.start()
-        if self.zero is not None:
-            self.zero.start()
+        if self.zeros is not None:
+            self.zeros.start()
         if self.mqtt is not None:
             self.mqtt.start()
 
@@ -488,9 +515,19 @@ class App:
                 log.exception("분석 오류")
             last_t = now
 
+    def frame_period(self) -> float:
+        """다음 프레임까지 (초). 평소 config [lcd] fps, 움직이는 동안은 60fps (부드러운 움직임 · C 코어일 때)."""
+        fast_core = getattr(self.core, "name", "") == "c"
+        fps = self.cfg.lcd.fps if fast_core else min(self.cfg.lcd.fps, 30)
+        if fast_core and getattr(self.state, "smooth_motion", True):
+            try:
+                if self.screen.animating:
+                    fps = max(fps, SMOOTH_FPS)
+            except Exception:
+                log.exception("움직임 확인 오류")
+        return 1.0 / max(1, fps)
+
     def _lcd_loop(self) -> None:
-        fps = self.cfg.lcd.fps if getattr(self.core, "name", "") == "c" else min(self.cfg.lcd.fps, 30)
-        period = 1.0 / max(1, fps)
         next_t = self.clock()
         while not self._stop_evt.is_set():
             now = self.clock()
@@ -503,17 +540,21 @@ class App:
                     self._show_error_logged = True
             except Exception:
                 log.exception("LCD 프레임 오류")
+            period = self.frame_period()
             next_t += period
             wait = next_t - self.clock()
             if wait < -period:
                 next_t = self.clock()
             elif wait > 0:
-                self._stop_evt.wait(wait)
+                if self._wake.wait(wait):               # 키가 들어오면 기다리지 않고 바로 다음 프레임
+                    self._wake.clear()
+                    next_t = self.clock()
 
     def stop(self) -> None:
         if self._stop_evt.is_set():
             return
         self._stop_evt.set()
+        self._wake.set()
         if self.keyboard is not None:
             try:
                 self.keyboard.stop()
@@ -534,10 +575,10 @@ class App:
                 self.mqtt.stop()
             except Exception:
                 log.exception("MQTT 정리 오류")
-        if self.zero is not None:                       # GPIO보다 먼저: 제로 핀은 제로의 "끊기면" 설정을 따른다
-            self.zero.on_state = lambda online, path: None
+        if self.zeros is not None:                      # GPIO보다 먼저: 제로 핀은 제로의 "끊기면" 설정을 따른다
+            self.zeros.on_state = None
             try:
-                self.zero.stop()
+                self.zeros.stop()
             except Exception:
                 log.exception("제로 연결 정리 오류")
         if self.net is not None:

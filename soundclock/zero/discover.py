@@ -75,6 +75,29 @@ class Found:
         return out
 
 
+def shared_v4(found: list, ifaces: list) -> set[str]:
+    """어느 제로로 갈지 모르는 IPv4 주소들.
+
+    USB로 제로 두 대를 꽂으면 둘 다 10.12.194.1을 쓸 수 있다. 같은 주소로 답한 제로가 둘 이상이거나,
+    그 주소가 든 망이 우리 인터페이스 둘 이상에 있으면 (usb0·usb1이 같은 망) 그 주소는 믿지 않는다.
+    """
+    seen: dict[str, set] = {}
+    for f in found:
+        for r in getattr(f, "routes", ()):
+            if not r.v6:
+                seen.setdefault(r.ip, set()).add(f.id)
+    out = {ip for ip, ids in seen.items() if len(ids) > 1}
+    for ip in seen:
+        if sum(1 for x in ifaces if x.kind != "loop" and x.contains(ip)) > 1:
+            out.add(ip)
+    return out
+
+
+def route_key(r: Route, ambiguous=frozenset()) -> tuple:
+    """길 순서: 좋은 길(USB > 랜선 > Wi-Fi)부터, 같은 길이면 IPv4 → IPv6 → 겹치는 IPv4."""
+    return (PATH_RANK.get(r.path, 9), 2 if r.ip in ambiguous else int(r.v6))
+
+
 def classify(ip: str, scope: int, ifaces: list) -> Route:
     f = sysnet.iface_for(ip, ifaces, scope)
     try:

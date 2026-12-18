@@ -13,6 +13,8 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
+from ..zero.backend import is_zero
+
 POLL_S = 0.5
 
 # " 17: op dh pd | hi // GPIO17 = output" · " 2: a0    pu | hi // GPIO2 = SDA1"
@@ -99,7 +101,7 @@ class PinctrlPoller:
         now, w = self.clock(), self.wall()
         by_gpio = {}
         if self.gpio is not None:
-            by_gpio = {self.gpio.spec(n).pin: n for n in self.gpio.names if not n.startswith("zero.")}
+            by_gpio = {self.gpio.spec(n).pin: n for n in self.gpio.names if not is_zero(n)}
         with self._lock:
             old = self.table
             self.error = err

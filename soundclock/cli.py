@@ -121,9 +121,11 @@ def cmd_status(out, path) -> int:
         lines.append(f"켜진 출력 핀: {', '.join(r['pins_on']) or '없음'}")
     if r.get("next_schedule"):
         lines.append(f"다음 예약: {r['next_schedule']}")
-    z = r.get("zero")
-    if isinstance(z, dict):
-        lines.append("제로: " + _zero_line(z))
+    zs = [z for z in (r.get("zeros") or []) if isinstance(z, dict)]
+    if len(zs) > 1:
+        lines += [f"제로 {z.get('slot', i + 1)}: " + _zero_line(z) for i, z in enumerate(zs)]
+    elif isinstance(r.get("zero"), dict):
+        lines.append("제로: " + _zero_line(r["zero"]))
     n = r.get("net")
     if isinstance(n, dict):
         inet = "확인 중" if n.get("online") is None else ("연결됨" if n.get("online") else "끊김")
@@ -142,7 +144,6 @@ def _zero_line(z: dict) -> str:
 
 
 def cmd_zero(out, path) -> int:
-    from .net.text import throttle_text
     r = _ask({"cmd": "zero"}, path)
     if r is None:
         _out(NOT_RUNNING, out)
@@ -150,7 +151,17 @@ def cmd_zero(out, path) -> int:
     if not r.get("ok"):
         _out(r.get("error", "실패했어요"), out)
         return 2
-    lines = [f"제로: {_zero_line(r)}"]
+    zs = [z for z in (r.get("zeros") or []) if isinstance(z, dict)]
+    if len(zs) > 1:                              # 제로 여러 대 (3.3): 한 대씩
+        _out("\n\n".join(_zero_lines(z, f"제로 {z.get('slot', i + 1)}") for i, z in enumerate(zs)), out)
+        return 0
+    _out(_zero_lines(r, "제로"), out)
+    return 0
+
+
+def _zero_lines(r: dict, name: str) -> str:
+    from .net.text import throttle_text
+    lines = [f"{name}: {_zero_line(r)}"]
     if r.get("host") or r.get("model"):
         lines.append(f"이름: {r.get('host', '')} · {r.get('model', '')}")
     if r.get("online"):
@@ -165,8 +176,7 @@ def cmd_zero(out, path) -> int:
         lines.append("할 일: 제로 전원과 데이터 케이블(가운데 USB 포트)을 확인, LCD 제로 연결 → 도움말")
     else:
         lines.append("할 일: LCD 메뉴 → 제로 → 제로 연결 → 찾기 · 짝 맺기")
-    _out("\n".join(lines), out)
-    return 0
+    return "\n".join(lines)
 
 
 def _offline_stats():
@@ -297,6 +307,15 @@ def log_rows(events, name: str | None, n: int) -> list[dict]:
             for e in rows]
 
 
+def fleet_info(app) -> list[dict]:
+    """쓰는 제로마다 zero_info + slot (제로 1부터)."""
+    zs = getattr(app, "zeros", None)
+    if zs is not None:
+        return [dict(zero_info(z), slot=s) for s, z in zs.items()]
+    z = getattr(app, "zero", None)
+    return [dict(zero_info(z), slot=1)] if z is not None else []
+
+
 def zero_info(z) -> dict:
     """제로 연결 상태 (소켓으로 보낼 수 있는 값만)."""
     st = z.status if z.online else {}
@@ -315,16 +334,17 @@ def ctl_handler(app):
     def handle(msg: dict) -> dict:
         cmd = msg.get("cmd")
         hub = app.hub
-        zero, net = getattr(app, "zero", None), getattr(app, "net", None)
+        net = getattr(app, "net", None)
+        zeros = fleet_info(app) if cmd in ("zero", "status") else []
         if cmd == "zero":
-            if zero is None:
+            if not zeros:
                 return {"ok": False, "error": "제로 연결을 못 써요 (프로그램을 다시 켜 보세요)"}
-            return {"ok": True, **zero_info(zero)}
+            return {"ok": True, **zeros[0], "zeros": zeros}
         if cmd == "status":
             res = {"ok": True, "screen": app.screen.top_id, "theme": app.state.theme, "lcd_mode": app.lcd_mode,
                    "temp": None, "pins_on": None, "next_schedule": None}
-            if zero is not None:
-                res["zero"] = zero_info(zero)
+            if zeros:
+                res["zero"], res["zeros"] = zeros[0], zeros
             if net is not None:
                 res["net"] = {"online": net.online, "route": net.routes[0].get("dev", "") if net.routes else "",
                               "ssid": net.ssid, "hijack": bool(net.hijack)}

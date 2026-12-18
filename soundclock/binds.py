@@ -43,8 +43,13 @@ SOURCE_OF = {"note": "note", "melody": "melody", "clap": "clap", "knock": "knock
 # 연결·네트워크 사건 (4단계): 종류 → 될 수 있는 말
 LINK_EVENTS = {"zero": ("online", "offline"), "usb": ("added", "removed"), "lan": ("up", "down"),
                "wifi": ("up", "down"), "net": ("online", "offline")}
+# 제로가 여러 대면 (3.3): 제로 1은 예전 그대로 "zero:online", 제로 2~4는 "zero2:online"…
+ZERO_KINDS = ("zero", "zero2", "zero3", "zero4")
+for _k in ZERO_KINDS[1:]:
+    LINK_EVENTS[_k] = ("online", "offline")
+    SOURCE_OF[_k] = "zero"
 
-_NAME_RE = re.compile(r"^(zero\.)?[a-z][a-z0-9_]{0,15}$")
+_NAME_RE = re.compile(r"^(zero[2-4]?\.)?[a-z][a-z0-9_]{0,15}$")
 _WORD_RE = re.compile(r"^[A-Z0-9]{1,16}$")
 
 
@@ -585,6 +590,9 @@ LINK_TEXT = {
            "wifi": {"up": "Wi-Fi 已连接", "down": "Wi-Fi 断开"},
            "net": {"online": "网络已连通", "offline": "网络断开"}},
 }
+for _n in (2, 3, 4):
+    LINK_TEXT["ko"][f"zero{_n}"] = {"online": f"제로 {_n} 연결됨", "offline": f"제로 {_n} 끊김"}
+    LINK_TEXT["zh"][f"zero{_n}"] = {"online": f"Zero {_n} 已连接", "offline": f"Zero {_n} 断开"}
 SOLFEGE = {"ko": dict(zip(NOTE_NATURALS, ("도", "레", "미", "파", "솔", "라", "시"))),
            "zh": dict(zip(NOTE_NATURALS, ("Do", "Re", "Mi", "Fa", "Sol", "La", "Si")))}
 
