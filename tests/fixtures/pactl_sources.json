@@ -1,0 +1,16 @@
+[
+  {"index": 47, "state": "SUSPENDED", "name": "alsa_output.platform-fef00700.hdmi.hdmi-stereo.monitor",
+   "description": "Monitor of Built-in Audio Digital Stereo (HDMI)", "driver": "PipeWire",
+   "sample_specification": "s32le 2ch 48000Hz", "monitor_of_sink": "alsa_output.platform-fef00700.hdmi.hdmi-stereo",
+   "flags": ["DECIBEL_VOLUME", "LATENCY"]},
+  {"index": 52, "state": "SUSPENDED", "name": "alsa_input.usb-MACROSILICON_USB_Video-02.analog-stereo",
+   "description": "USB Video Analog Stereo", "driver": "PipeWire",
+   "sample_specification": "s16le 2ch 48000Hz", "monitor_of_sink": null,
+   "flags": ["HARDWARE", "HW_MUTE_CTRL", "HW_VOLUME_CTRL", "DECIBEL_VOLUME", "LATENCY"]},
+  {"index": 58, "state": "RUNNING", "name": "alsa_input.usb-Sonix_Technology_Co.__Ltd._HD_Web_Camera_SN0001-02.mono-fallback",
+   "description": "HD Web Camera Analog Stereo", "driver": "PipeWire",
+   "sample_specification": "s16le 1ch 48000Hz",
+   "flags": ["HARDWARE", "HW_MUTE_CTRL", "HW_VOLUME_CTRL", "DECIBEL_VOLUME", "LATENCY"]},
+  {"index": 61, "state": "SUSPENDED", "name": "bluez_output.AA_BB_CC_DD_EE_FF.1.monitor",
+   "description": "Monitor of Buds", "driver": "PipeWire", "sample_specification": "s16le 2ch 48000Hz"}
+]
